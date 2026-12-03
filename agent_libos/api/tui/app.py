@@ -7,31 +7,32 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import partial
-import json
-import locale
+import logging
+import os
 import time
 from typing import Any, TYPE_CHECKING
 from uuid import uuid4
 
 from rich.cells import cell_len
-from rich.syntax import Syntax
 from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.message import Message
 from textual.widget import Widget
-from textual.widgets import Button, Input, Static
+from textual.widgets import Button, Static
 
 from agent_libos.models.exceptions import HumanApprovalRequired
 
 from .errors import SubmissionNotStarted
 from .presentation import terminal_text
-from .ui_chrome import Home, Sidebar, display_path
-from .ui_dialogs import Choice, HelpScreen, LeaderScreen, Picker
+from .product import DEFAULT_PRODUCT, ProductCommand, WorkbenchProduct
+from .ui_approval import Approval
+from .ui_chrome import Home, Sidebar, display_path, usage_figures
+from .ui_dialogs import Choice, HelpScreen, LeaderScreen, Picker, TextScreen
 from .ui_labels import SPINNER, compact_number, problem_text, state_label, status_family
-from .ui_prompt import COMMANDS, Composer, PromptBox, palette_choices
+from .ui_language import resolve_language
+from .ui_prompt import Composer, PromptBox, command_registry, palette_choices
 from .ui_review import DiffReview, ReviewDocument
 from .ui_transcript import (
     Activity, AgentMessage, CommandBlock, TurnDiff, TurnFooter, UserMessage, glyph_text,
@@ -51,6 +52,10 @@ LEADER_KEYS = (
 _INTERRUPT_WINDOW_S = 5.0
 _QUIT_WINDOW_S = 2.0
 _SIDEBAR_MIN_WIDTH = 121
+# The decision dock and the composer each take at most a third of the terminal's rows.
+_DOCK_SHARE = 3
+_DOCK_MIN_ROWS = 6
+_LOG = logging.getLogger(__name__)
 
 
 def conversation_rows(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -66,95 +71,6 @@ def conversation_rows(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         else:
             rows.append({"id": item["id"], "kind": "activity", "turn_id": item.get("turn_id"), "steps": [item]})
     return rows
-
-
-def _detail_text(detail: str) -> Text:
-    """Highlight a JSON-only operation preview; any other detail stays plain."""
-    try:
-        json.loads(detail)
-    except ValueError:
-        return Text(detail)
-    highlighted = Syntax(detail, "json", theme="ansi_dark", word_wrap=True).highlight(detail)
-    highlighted.rstrip_end(len(detail))
-    return highlighted
-
-
-class Approval(Vertical):
-    """A decision always carries the exact projected request the user saw."""
-
-    DEFAULT_CSS = """
-    Approval { height: auto; margin: 1 0 0 0; padding: 0 1; border-left: heavy $warning; background: $surface; }
-    Approval:focus-within { border-left: heavy $accent; }
-    Approval .approval-title { color: $warning; text-style: bold; height: auto; }
-    Approval .approval-detail { color: $text-muted; height: auto; }
-    Approval Input { margin: 1 0 0 0; }
-    Approval .actions { height: auto; min-height: 1; margin: 1 0 0 0; }
-    Approval .actions Button { width: auto; min-width: 6; margin: 0 1 0 0; }
-    Approval .approval-keys { color: $text-muted; height: auto; }
-    """
-
-    class Decision(Message):
-        def __init__(self, request_id: str, choice: str, answer: str) -> None:
-            super().__init__()
-            self.request_id, self.choice, self.answer = request_id, choice, answer
-
-    def __init__(self, request: dict[str, Any], translate: Callable[[str, str], str]) -> None:
-        super().__init__(classes="approval")
-        self.request = request
-        self.translate = translate
-        self.actions: dict[Button, str] = {}
-
-    def compose(self) -> ComposeResult:
-        question = self.request.get("allow_answer")
-        title = self.translate("Question", "需要你回答") if question else self.translate("Permission required", "需要你的决定")
-        yield Static("△ " + title, classes="approval-title role", markup=False)
-        yield Static(terminal_text(self.request["prompt"]), markup=False)
-        if self.request.get("detail"):
-            yield Static(_detail_text(terminal_text(self.request["detail"])), classes="approval-detail", markup=False)
-        if question:
-            yield Input(placeholder=self.translate("Your answer", "你的回答"))
-        labels = {
-            "approve": self.translate("Approve", "批准"),
-            "reject": self.translate("Reject", "拒绝"),
-            "answer": self.translate("Send answer", "提交回答"),
-            "ask_each_time": self.translate("Ask each time", "每次询问"),
-            "always_allow": self.translate("Always allow", "总是允许"),
-            "always_deny": self.translate("Always deny", "总是拒绝"),
-        }
-        with Horizontal(classes="actions"):
-            for choice in self.request["choices"]:
-                label = labels.get(choice["id"], choice["label"])
-                button = Button(Text(terminal_text(label, multiline=False)), compact=True)
-                self.actions[button] = choice["id"]
-                yield button
-        yield Static(self.translate("tab focus   ←→ select   enter confirm", "Tab 聚焦   ←→ 选择   Enter 确认"),
-                     classes="approval-keys", markup=False)
-
-    def on_key(self, event: events.Key) -> None:
-        focused = self.app.focused
-        if event.key in {"left", "right"} and isinstance(focused, Button) and focused in self.actions:
-            event.stop()
-            buttons = list(self.actions)
-            step = 1 if event.key == "right" else -1
-            buttons[(buttons.index(focused) + step) % len(buttons)].focus()
-
-    @on(Input.Submitted)
-    def submit_answer(self, event: Input.Submitted) -> None:
-        if event.value.strip() and "answer" in self.actions.values():
-            event.stop()
-            self.post_message(self.Decision(self.request["id"], "answer", event.value))
-
-    @on(Button.Pressed)
-    def decide(self, event: Button.Pressed) -> None:
-        event.stop()
-        choice = self.actions[event.button]
-        answer_input = self.query(Input).first() if self.request.get("allow_answer") else None
-        answer = answer_input.value if answer_input is not None else ""
-        if choice == "answer" and not answer.strip():
-            assert answer_input is not None
-            answer_input.focus()
-            return
-        self.post_message(self.Decision(self.request["id"], choice, answer))
 
 
 def _relative_time(created_at: str, chinese: bool) -> tuple[str, str]:
@@ -213,7 +129,7 @@ class WorkbenchApp(App[None]):
     #chat.home #timeline, #chat.home #history-nav, #chat.home #jump-row { display: none; }
     #chat.home #home { display: block; }
     #chat.home #input-stack { max-width: 75; }
-    #decision-dock { height: auto; max-height: 32vh; margin-bottom: 1; scrollbar-size-vertical: 1; }
+    #decision-dock { height: auto; margin-bottom: 1; scrollbar-size-vertical: 1; }
     #notice { height: auto; padding: 0 1; color: $warning; }
     #status-bar { height: 1; padding-left: 2; }
     #status { width: 1fr; height: 1; }
@@ -231,10 +147,34 @@ class WorkbenchApp(App[None]):
     .role { color: $accent; text-style: bold; }
     """
 
-    def __init__(self, controller: Workbench, language: str | None = None) -> None:
+    def __init__(self, controller: Workbench, language: str | None = None,
+                 product: WorkbenchProduct | None = None) -> None:
         super().__init__()
         self.controller = controller
-        self.chinese = (language or locale.getlocale()[0] or "en").lower().startswith("zh")
+        if product is None:
+            product = getattr(controller, "product", None)
+        self.product: WorkbenchProduct = product if isinstance(product, WorkbenchProduct) else DEFAULT_PRODUCT
+        if type(self.product) is not WorkbenchProduct and self.product_name:
+            self.title = self.product_name
+        gui = getattr(getattr(controller, "config", None), "gui", None)
+        self.language = resolve_language(language, configured=getattr(gui, "tui_language", None),
+                                         product=getattr(self.product, "language", None))
+        self.chinese = self.language == "zh"
+        # Built-in commands and leader keys win over a product's.
+        product_commands = [c for c in getattr(self.product, "commands", ()) or () if isinstance(c, ProductCommand)]
+        self.commands = command_registry(product_commands, reserved_keys=[key for key, _ in LEADER_KEYS])
+        self.product_commands = {name for name, spec in self.commands.items() if spec.group == "Product"}
+        self.leader_keys = [*LEADER_KEYS, *(
+            (spec.keys.removeprefix("ctrl+x "), name) for name, spec in self.commands.items()
+            if name in self.product_commands and spec.keys.startswith("ctrl+x "))]
+        # Set by a product command that ends the app with a result for its launcher.
+        self.product_exit: str | None = None
+        # A missing-credential notice and the model it was shown for.
+        self.model_hint = ""
+        self.model_hint_for: str | None = None
+        self._failed_hooks: set[str] = set()
+        # VS Code's integrated terminal binds ctrl+p and F1 itself; `/` commands always reach the app.
+        self.vscode = os.environ.get("TERM_PROGRAM", "").strip().lower() == "vscode"
         self.backend_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="libos-tui")
         self.state: dict[str, Any] = {}
         self.send_intents: dict[str, tuple[str, str]] = {}
@@ -260,11 +200,17 @@ class WorkbenchApp(App[None]):
     def t(self, english: str, chinese: str) -> str:
         return chinese if self.chinese else english
 
+    @property
+    def product_name(self) -> str:
+        name = getattr(self.product, "name", "")
+        return terminal_text(name, multiline=False) if isinstance(name, str) else ""
+
     def compose(self) -> ComposeResult:
         with Horizontal(id="main"):
             self.chat = Vertical(id="chat")
             with self.chat:
-                yield Home(id="home")
+                self.home = Home(id="home")
+                yield self.home
                 self.history_nav = Horizontal(id="history-nav")
                 with self.history_nav:
                     self.older = Button(self.t("← Older", "← 更早"), id="older", compact=True)
@@ -286,7 +232,8 @@ class WorkbenchApp(App[None]):
                     self.notice = Static("", id="notice", markup=False)
                     yield self.notice
                     self.prompt = PromptBox(self.t, self.controller.config.gui.tui_input_history_limit,
-                                            self.search_files, self.command, self.show_problem)
+                                            self.search_files, self.command, self.show_problem,
+                                            commands=self.commands, chinese=self.chinese)
                     self.composer = self.prompt.editor
                     yield self.prompt
                     with Horizontal(id="status-bar"):
@@ -301,13 +248,91 @@ class WorkbenchApp(App[None]):
                         yield self.trust_button
                         self.hint = Static("", id="hint", markup=False)
                         yield self.hint
-            self.sidebar = Sidebar(self.t, self.chinese)
+            self.sidebar = Sidebar(self.t, self.chinese, self.product_name)
             yield self.sidebar
             self.review = DiffReview(self.t)
             yield self.review
 
     async def search_files(self, query: str) -> FileChoices:
         return await self.call(self.controller.file_choices, query)
+
+    # -- Product (the ProductUI facade handed to product commands) ------------------------
+
+    def _product_hook(self, name: str, *args: Any) -> Any:
+        """Call a presentation hook; a defective product must not break the workbench."""
+        hook = getattr(self.product, name, None)
+        if not callable(hook):
+            return None
+        try:
+            return hook(*args)
+        except Exception:
+            if name not in self._failed_hooks:
+                self._failed_hooks.add(name)
+                _LOG.exception("workbench product hook %s failed", name)
+            return None
+
+    def _run_product(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """Run product UI code on the UI thread; its errors become a safe notice."""
+        try:
+            return fn(*args)
+        except Exception as exc:
+            self.show_problem(exc)
+            return None
+
+    def pick_choice(self, title: str, choices: list[tuple[str, str]], callback: Callable[[str | None], Any], *,
+                    detail: str = "", current: str | None = None) -> None:
+        items = [Choice(str(key), terminal_text(str(label), multiline=False), current=key == current)
+                 for key, label in choices]
+        self.pick(terminal_text(title, multiline=False), items, lambda key: self._run_product(callback, key),
+                  detail=terminal_text(detail) if detail else "")
+
+    def show_text(self, title: str, text: str) -> None:
+        self.prompt.dismiss_choices()
+        self.push_screen(TextScreen(title, text, self.t("↑↓ scroll   PgUp/PgDn page   Esc close",
+                                                        "↑↓ 滚动   PgUp/PgDn 翻页   Esc 关闭")))
+
+    def notify_text(self, text: str, *, error: bool = False) -> None:
+        self.notify(terminal_text(text), severity="error" if error else "information", markup=False)
+
+    def run_background(self, fn: Callable[[], Any], done: Callable[[Any], Any] | None = None) -> None:
+        self.product_task(fn, done)
+
+    @work(group="product")
+    async def product_task(self, fn: Callable[[], Any], done: Callable[[Any], Any] | None) -> None:
+        try:
+            result = await self.call(fn)
+        except Exception as exc:
+            if self.is_running:
+                self.show_problem(exc)
+            return
+        if done is not None and self.is_running:
+            self._run_product(done, result)
+
+    def request_exit(self, code: str) -> None:
+        self.product_exit = code
+        self.exit()
+
+    def set_composer_text(self, text: str) -> None:
+        self.prompt.dismiss_choices()
+        self.prompt.set_text(terminal_text(text))
+        self.composer.focus()
+
+    def refresh_product(self) -> None:
+        """Re-render what the product contributes: the home title and text, and the status bar."""
+        if not self.default_screen_ready:
+            return
+        title = self._product_hook("home_title")
+        lines = [line for line in title if isinstance(line, str)] if isinstance(title, list) else None
+        text = self._product_hook("home_text", self.chinese)
+        self.home.set_product(lines or None, text if isinstance(text, str) else None,
+                              self.vscode_tip() if self.vscode else "")
+        if self.state:
+            self.update_status()
+            self.update_notice()
+        self.update_footer()
+
+    def run_product_command(self, name: str, argument: str) -> None:
+        self._run_product(self.product.run_command, self, name, argument)
 
     def on_mount(self) -> None:
         theme = getattr(self.controller.config.gui, "tui_theme", None)
@@ -327,10 +352,16 @@ class WorkbenchApp(App[None]):
         self.theme_changed_signal.subscribe(self, self.recolor)
         self.watch(self.log_view, "scroll_y", self.update_jump, init=False)
         self.set_composer_height(self.size.height)
-        self.update_footer()
+        self.refresh_product()
+        if self.vscode:
+            self.notify(self.vscode_tip(), timeout=8)
         self.poll()
         self.set_interval(self.controller.config.gui.tui_poll_interval_s, self.poll)
         self.set_interval(0.1, self.tick)
+
+    def vscode_tip(self) -> str:
+        return self.t("In VS Code, ctrl+p and F1 may open VS Code's own menus. Type / for commands; they always work.",
+                      "在 VS Code 中，ctrl+p 和 F1 可能被 VS Code 占用；输入 / 即可使用命令，始终有效。")
 
     def on_unmount(self) -> None:
         self.send_intents.clear()
@@ -358,7 +389,7 @@ class WorkbenchApp(App[None]):
                 new_state = await self.call(self.controller.snapshot)
             except Exception as exc:
                 if self.is_running:
-                    self.poll_error = problem_text(exc)
+                    self.poll_error = problem_text(exc, self.chinese)
                     self.update_notice()
                 return
             if not self.is_running:
@@ -415,6 +446,12 @@ class WorkbenchApp(App[None]):
             return terminal_text(title, multiline=False)
         return self.t("New session", "新会话")
 
+    def agent_label(self) -> str:
+        """The stock workbench codes; a product names itself."""
+        if type(self.product) is WorkbenchProduct or not self.product_name:
+            return self.t("Coding", "编码")
+        return self.product_name
+
     def update_status(self) -> None:
         """The row under the composer names the agent and model, or the shell for `!` input."""
         line = Text()
@@ -423,18 +460,41 @@ class WorkbenchApp(App[None]):
             line.append("  " + self.t("runs one command under the project's shell policy",
                                       "按项目的命令策略运行一条命令"), style="dim")
         else:
-            line.append(self.t("Coding", "编码"), style="bold")
+            line.append(self.agent_label(), style="bold")
             line.append("  " + self.model_text(), style="dim")
         env = self.current_model().get("missing_env")
         self.model_button.display = bool(env)
         if env:
             line.append("  ·  " + self.t("Missing ", "缺少 ") + terminal_text(env, multiline=False), style="yellow")
+        status = self._product_hook("status_text", self.chinese)
+        if isinstance(status, str) and status.strip():
+            line.append("  ·  " + terminal_text(" ".join(status.split()), multiline=False), style="cyan")
         self.status_line.update(line)
 
+    def missing_model_text(self) -> str | None:
+        """Why a message cannot be sent with the selected model, or None when it can."""
+        env = self.current_model().get("missing_env")
+        if not env:
+            return None
+        hint = self._product_hook("missing_model_hint", self.chinese)
+        if isinstance(hint, str) and hint.strip():
+            return terminal_text(hint.strip())
+        name = terminal_text(str(env), multiline=False)
+        return self.t(f"The selected model needs the environment variable {name}. "
+                      "Set it and restart, or choose another model with /models.",
+                      f"所选模型需要环境变量 {name}。请设置后重新启动，或用 /models 选择其他模型。")
+
     def update_notice(self) -> None:
-        """Surface only states that need the reader: retries, budget stops and failures."""
+        """Surface only states that need the reader: credentials, retries, budget stops and failures."""
         if self.poll_error:
             self.notice.update(Text("✗ " + self.poll_error))
+            self.notice.display = True
+            return
+        if self.model_hint and (self.model_hint_for != self.state.get("model")
+                                or not self.current_model().get("missing_env")):
+            self.model_hint, self.model_hint_for = "", None
+        if self.model_hint:
+            self.notice.update(Text("◆ " + self.model_hint))
             self.notice.display = True
             return
         status = self.state.get("status", "")
@@ -443,6 +503,10 @@ class WorkbenchApp(App[None]):
             text = Text()
             text.append_text(glyph_text(status))
             text.append(" " + state_label(status, self.chinese))
+            hint = self.state.get("failure_hint")
+            guidance = hint.get("zh" if self.chinese else "en") if isinstance(hint, dict) else None
+            if isinstance(guidance, str) and guidance.strip():
+                text.append("\n  " + terminal_text(guidance.strip()), style="dim")
             self.notice.update(text)
             self.notice.display = True
         else:
@@ -486,10 +550,12 @@ class WorkbenchApp(App[None]):
             width = min(width, 75)
         shown = self.activity.content if working else self.trust_button.label
         room = width - cell_len(getattr(shown, "plain", str(shown))) - 4
-        usage = self.state.get("usage") or {}
-        candidates = [(1, "ctrl+p " + self.t("commands", "命令"))]
-        if usage.get("tokens") and not self.sidebar.display:
-            candidates.append((0, compact_number(int(usage["tokens"])) + (" token" if self.chinese else " tokens")))
+        # VS Code's terminal keeps ctrl+p for itself; `/` reaches the composer everywhere.
+        palette = "/ " + self.t("commands", "命令") if self.vscode else "ctrl+p " + self.t("commands", "命令")
+        candidates = [(1, palette)]
+        figures = usage_figures(self.state)
+        if figures and figures["tokens"] and not self.sidebar.display:
+            candidates.append((0, compact_number(figures["tokens"]) + (" token" if self.chinese else " tokens")))
         candidates.append((2, "ctrl+x " + self.t("more", "更多")))
         pieces = []
         for position, text in candidates:
@@ -504,7 +570,15 @@ class WorkbenchApp(App[None]):
             self.update_footer()
 
     def set_composer_height(self, height: int) -> None:
-        self.composer.styles.max_height = max(6, height // 3)
+        """Cap the composer and the decision dock in cells.
+
+        Percent heights do not bind inside the auto-height input stack, so a
+        long card would otherwise push the transcript and its own buttons
+        off screen. The dock scrolls; its buttons sit near the top.
+        """
+        rows = max(_DOCK_MIN_ROWS, height // _DOCK_SHARE)
+        self.composer.styles.max_height = rows
+        self.decision_dock.styles.max_height = rows
 
     def apply_layout(self, width: int) -> None:
         if not self.default_screen_ready:
@@ -583,6 +657,9 @@ class WorkbenchApp(App[None]):
         for index, widget in enumerate(ordered):
             self.approvals.move_child(widget, before=index)
         self.decision_dock.display = bool(requests)
+        if new:
+            # A new decision starts at its summary and buttons, not where the reader left the dock.
+            self.decision_dock.scroll_home(animate=False, immediate=True)
 
     @staticmethod
     def row_keys(rows: list[dict[str, Any]]) -> Iterator[tuple[str, str, str | None]]:
@@ -639,7 +716,9 @@ class WorkbenchApp(App[None]):
             return Activity(item["steps"], self.chinese)
         if kind == "user":
             button = TurnDiff(turn_id, self.t("Turn diff", "本轮改动")) if turn_id else None
-            return UserMessage(item["text"], button)
+            # Later inputs of a turn were sent while it ran and joined it.
+            note = "" if turn_id or not item.get("turn_id") else "↳ " + self.follow_up_text()
+            return UserMessage(item["text"], button, note)
         if kind == "assistant":
             return AgentMessage(item["text"], self.code_background())
         if kind == "command":
@@ -656,7 +735,10 @@ class WorkbenchApp(App[None]):
             self.notify(self.t("Review the approval above the composer.", "请查看输入框上方的审批卡。"))
             self.poll()
         else:
-            self.notify(problem_text(exc), severity="error", markup=False)
+            self.notify(problem_text(exc, self.chinese), severity="error", markup=False)
+
+    def follow_up_text(self) -> str:
+        return self.t("Added to the current turn as a follow-up message", "已作为补充消息加入当前轮次")
 
     # -- Sending ------------------------------------------------------------------------------
 
@@ -675,9 +757,14 @@ class WorkbenchApp(App[None]):
         if (text.startswith("/") and not text.startswith("//")
                 and (text == "/restart" or text.split(maxsplit=1)[0] != "/restart")):
             self.command(text)
-        else:
-            session_id = self.state["session_id"]
-            self.ensure_trust(lambda: self.send_draft(session_id, draft))
+            return
+        if not text.startswith("!") and (hint := self.missing_model_text()) is not None:
+            # A message for a model without credentials would only fail; keep the draft.
+            self.model_hint, self.model_hint_for = hint, self.state.get("model")
+            self.update_notice()
+            return
+        session_id = self.state["session_id"]
+        self.ensure_trust(lambda: self.send_draft(session_id, draft))
 
     @on(Composer.Changed)
     def composer_changed(self) -> None:
@@ -703,12 +790,16 @@ class WorkbenchApp(App[None]):
 
     @work
     async def deliver(self, session: str, original: str, request_id: str) -> None:
+        running = self.state.get("active_turn_id") if self.state.get("session_id") == session else None
         try:
-            await self.call(self.controller.submit, original.strip(), request_id=request_id)
+            turn_id = await self.call(self.controller.submit, original.strip(), request_id=request_id)
             self.prompt.remember(session, original)
             if session == self.state["session_id"] and self.composer.text == original:
                 self.composer.clear()
             self.send_intents.pop(session, None)
+            if running is not None and turn_id == running and not original.strip().startswith("!"):
+                # The controller merged the message into the turn that is still running.
+                self.notify(self.follow_up_text(), timeout=4)
             if session == self.state["session_id"] and self.state.get("has_newer"):
                 await self.call(self.controller.page_history, "latest")
             await self.refresh_view()
@@ -728,10 +819,12 @@ class WorkbenchApp(App[None]):
             return
         trusted = self.state["trusted"]
         scope = terminal_text(self.state["project"], multiline=False)
-        detail = self.t(
-            "Project files: read and write. Local Git: read and diff. Deletion and commands use separate policies.",
-            "项目文件可读写，本地 Git 可读取和查看差异。删除与命令分别由运行时策略控制。",
-        )
+        product_detail = self._product_hook("trust_detail", self.chinese)
+        detail = terminal_text(product_detail.strip()) if isinstance(product_detail, str) and product_detail.strip() \
+            else self.t(
+                "Project files: read and write. Local Git: read and diff. Deletion and commands use separate policies.",
+                "项目文件可读写，本地 Git 可读取和查看差异。删除与命令分别由运行时策略控制。",
+            )
         action = self.t("Revoke project trust", "撤销项目信任") if trusted else self.t("Trust this project", "信任此项目")
         choices = [Choice("cancel", self.t("Go back", "返回")), Choice("change", action)]
         def selected(key: str | None) -> None:
@@ -747,6 +840,7 @@ class WorkbenchApp(App[None]):
         self.prompt.dismiss_choices()
         kwargs.setdefault("keys", self.t("↑↓ select   enter confirm   esc close", "↑↓ 选择   Enter 确认   Esc 关闭"))
         kwargs.setdefault("empty", self.t("No results found", "没有匹配项"))
+        kwargs.setdefault("chinese", self.chinese)
         self.push_screen(Picker(title, choices, placeholder=self.t("Search…", "搜索…"), **kwargs), callback)
 
     def revoke_trust(self) -> None:
@@ -796,7 +890,7 @@ class WorkbenchApp(App[None]):
     def action_commands(self) -> None:
         if len(self.screen_stack) > 1 or not self.state:
             return
-        self.pick(self.t("Commands", "命令"), palette_choices(self.t),
+        self.pick(self.t("Commands", "命令"), palette_choices(self.t, self.commands, self.product_name),
                   lambda cmd: self.command(cmd) if cmd else None)
 
     def action_sessions(self) -> None:
@@ -845,17 +939,25 @@ class WorkbenchApp(App[None]):
 
         self.pick(self.t("Theme", "主题"), choices, chosen, on_highlight=preview)
 
+    def command_title(self, name: str) -> str:
+        spec = self.commands[name]
+        return self.t(spec.english, spec.chinese)
+
     def action_help(self) -> None:
         if len(self.screen_stack) > 1:
             return
         t = self.t
-        leader = [(f"ctrl+x {key}", t(COMMANDS[name].english, COMMANDS[name].chinese)) for key, name in LEADER_KEYS]
+        leader = [(f"ctrl+x {key}", self.command_title(name)) for key, name in self.leader_keys]
+        anywhere = [
+            ("ctrl+p", t("Command palette", "命令面板")), ("ctrl+o", t("Switch session", "切换会话")),
+            ("ctrl+x", t("Leader key: press a letter next", "前导键：随后按一个字母")),
+            ("f1", t("This reference", "本帮助")), ("ctrl+q, ctrl+c ×2", t("Quit", "退出")),
+        ]
+        if self.vscode:
+            anywhere.insert(0, ("/", t("Commands; works even when VS Code takes ctrl+p and F1",
+                                       "命令；VS Code 占用 ctrl+p 和 F1 时依然可用")))
         sections = [
-            (t("Anywhere", "全局"), [
-                ("ctrl+p", t("Command palette", "命令面板")), ("ctrl+o", t("Switch session", "切换会话")),
-                ("ctrl+x", t("Leader key: press a letter next", "前导键：随后按一个字母")),
-                ("f1", t("This reference", "本帮助")), ("ctrl+q, ctrl+c ×2", t("Quit", "退出")),
-            ]),
+            (t("Anywhere", "全局"), anywhere),
             (t("Composer", "输入框"), [
                 ("enter", t("Send, or steer the running turn", "发送，或补充正在运行的一轮")),
                 ("ctrl+j, shift+enter", t("New line", "换行")),
@@ -874,8 +976,12 @@ class WorkbenchApp(App[None]):
                 ("↑ ↓, enter", t("Choose a file, read its patch", "选择文件，阅读补丁")),
                 ("shift+tab, esc", t("Back to the list, close", "返回列表，关闭")),
             ]),
-            (t("Leader", "前导键"), leader),
         ]
+        product = [(name + (f"  {self.commands[name].keys}" if self.commands[name].keys else ""),
+                    self.command_title(name)) for name in self.commands if name in self.product_commands]
+        if product:
+            sections.insert(0, (self.product_name or t("Product", "产品"), product))
+        sections.append((t("Leader", "前导键"), leader))
         self.push_screen(HelpScreen(t("Keyboard shortcuts", "快捷键"), sections,
                                     t("↑↓ scroll   PgUp/PgDn page   Esc close", "↑↓ 滚动   PgUp/PgDn 翻页   Esc 关闭")))
 
@@ -887,7 +993,7 @@ class WorkbenchApp(App[None]):
             self.composer.action_cut()
             return
         self.prompt.dismiss_choices()
-        keys = [(key, name, self.t(COMMANDS[name].english, COMMANDS[name].chinese)) for key, name in LEADER_KEYS]
+        keys = [(key, name, self.command_title(name)) for key, name in self.leader_keys]
         self.push_screen(LeaderScreen("ctrl+x", keys), lambda name: self.command(name) if name else None)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
@@ -951,13 +1057,15 @@ class WorkbenchApp(App[None]):
         if name == "/restart":
             self.prompt.prepare_restart()
             return
-        if name not in COMMANDS and name != "/":
-            self.notify(self.t("Unknown command. Use // for a literal slash or Ctrl+P for commands.",
-                               "未知命令。以 // 开头可发送字面斜杠，按 Ctrl+P 查看命令。"))
+        if name not in self.commands and name != "/":
+            self.notify(self.t("Unknown command. Use // for a literal slash, or type / to list commands.",
+                               "未知命令。以 // 开头可发送字面斜杠，输入 / 可查看命令。"))
             return
         if self.composer.text.strip() == text:
             self.composer.clear()
-        if name == "/new":
+        if name in self.product_commands:
+            self.run_product_command(name, parts[1].strip() if len(parts) > 1 else "")
+        elif name == "/new":
             self.mutate(self.controller.new_session)
         elif name == "/sessions":
             self.action_sessions()

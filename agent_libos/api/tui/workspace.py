@@ -47,6 +47,8 @@ _NO_REPO = {
 }
 _UNICODE_ENCODINGS = {"utf8": "utf-8", "utf16": "utf-16", "utf16le": "utf-16-le", "utf16be": "utf-16-be",
                       "utf32": "utf-32", "utf32le": "utf-32-le", "utf32be": "utf-32-be"}
+# C0 controls other than tab, newline, vertical tab, form feed, carriage return and escape.
+_BINARY_CONTROLS = re.compile(r"[\x01-\x08\x0e-\x1a\x1c-\x1f\x7f]")
 _OMIT_DIRECTORIES = frozenset({".git", ".venv", "node_modules", "__pycache__", ".pytest_cache"})
 
 
@@ -187,7 +189,9 @@ def resolve_mentions(runtime: Runtime, pid: str, text: str) -> list[Attachment]:
             raise WorkbenchInputError("too many file references")
         with runtime.data_flow.activate(runtime.data_flow.current_context()):
             try:
-                file = read_coding_source(runtime, pid, path, ".")
+                # GBK/GB18030 sources (common in Windows lab projects) are attached
+                # as decoded text; edits still require UTF-8.
+                file = read_coding_source(runtime, pid, path, ".", display_fallback=True)
                 content = file.text
                 if start is not None and end is not None:
                     rows, _ = file.window(start, end - start + 1, require_end=True)
@@ -466,12 +470,39 @@ def _bounded_text(parts: list[str], limit: int) -> str:
     return data[:limit - len(suffix)].decode("utf-8", errors="ignore") + suffix.decode()
 
 
-def _file_lines(version: _File | None) -> list[str]:
+def _file_lines(version: _File | None) -> tuple[list[str], str | None]:
+    """A side's text lines and how it decoded: ``ascii``, ``utf-8`` or ``gb18030``.
+
+    Windows tools on Chinese systems still save sources as GBK, a subset of
+    GB 18030. NUL bytes, undecodable bytes or control characters mean binary.
+    """
     if not version or not version.data:
-        return []
-    if b"\0" in version.data:
+        return [], None
+    data = version.data
+    if b"\0" in data:
         raise ValueError("binary file")
-    return source_lines(version.data.decode("utf-8"))
+    if data.isascii():
+        return source_lines(data.decode("ascii")), "ascii"
+    try:
+        return source_lines(data.decode("utf-8")), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    try:
+        text = data.decode("gb18030")
+    except UnicodeDecodeError as exc:
+        raise ValueError("binary file") from exc
+    if _BINARY_CONTROLS.search(text):
+        raise ValueError("binary file")
+    return source_lines(text), "gb18030"
+
+
+def _encoding_label(old: str | None, new: str | None) -> str:
+    """Name a legacy encoding in a turn header; ASCII and UTF-8 need no label."""
+    if "gb18030" not in {old, new}:
+        return ""
+    if old in {None, "ascii"} or new in {None, "ascii"} or old == new:
+        return ", encoding gb18030"
+    return f", encoding {old} -> {new}"
 
 
 def _incomplete_diff(path: str, old: _File | None, new: _File | None) -> str | None:
@@ -506,12 +537,12 @@ def _unified(path: str, old: _File | None, new: _File | None) -> str | None:
 
 def _text_patch(path: str, old: _File | None, new: _File | None, mode_change: str) -> str:
     try:
-        a = _file_lines(old)
-        b = _file_lines(new)
+        a, old_encoding = _file_lines(old)
+        b, new_encoding = _file_lines(new)
     except ValueError:
         return f"[binary changed] {path}\n" + mode_change
     kind = "added" if old is None else "deleted" if new is None else "modified"
-    header = f"[{kind}] {path}\n" + mode_change
+    header = f"[{kind}{_encoding_label(old_encoding, new_encoding)}] {path}\n" + mode_change
     rows = difflib.unified_diff(
         a, b, fromfile=f"a/{path}" if old else "/dev/null", tofile=f"b/{path}" if new else "/dev/null"
     )

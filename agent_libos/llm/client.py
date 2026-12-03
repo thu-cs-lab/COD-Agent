@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import email.utils
 import hashlib
+import importlib.util
 import inspect
 import json
 import math
@@ -11,6 +12,8 @@ import os
 import random
 import secrets
 import threading
+import urllib.request
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -94,6 +97,171 @@ _PROVIDER_FAILURE_MARKER_ATTR = "_agent_libos_provider_failure_marker"
 _PROVIDER_FAILURE_OBSERVATION_ATTR = (
     "_agent_libos_provider_failure_observation"
 )
+_FAILURE_CODE_ATTR = "_agent_libos_llm_failure_code"
+_CHAT_TOOL_FINISH_REASONS: frozenset[str | None] = frozenset(
+    {None, "tool_calls", "function_call"}
+)
+
+# Public LLM failure codes. Each is a Host-chosen identifier from this closed
+# set; none carries provider-authored text. ``agent_libos.llm.failure_hints``
+# maps them to user guidance.
+LLM_ERROR_CODE = "llm_error"
+LLM_QUOTA_EXHAUSTED_CODE = "llm_quota_exhausted"
+LLM_CONTEXT_LENGTH_EXCEEDED_CODE = "llm_context_length_exceeded"
+LLM_CREDENTIALS_MISSING_CODE = "llm_credentials_missing"
+LLM_MODEL_NOT_CONFIGURED_CODE = "llm_model_not_configured"
+LLM_CUSTOM_BASE_URL_DISABLED_CODE = "llm_custom_base_url_disabled"
+LLM_SOCKS_PROXY_UNSUPPORTED_CODE = "llm_socks_proxy_unsupported"
+LLM_FAILURE_CODES: frozenset[str] = frozenset(
+    {
+        LLM_ERROR_CODE,
+        LLM_QUOTA_EXHAUSTED_CODE,
+        LLM_CONTEXT_LENGTH_EXCEEDED_CODE,
+        LLM_CREDENTIALS_MISSING_CODE,
+        LLM_MODEL_NOT_CONFIGURED_CODE,
+        LLM_CUSTOM_BASE_URL_DISABLED_CODE,
+        LLM_SOCKS_PROXY_UNSUPPORTED_CODE,
+    }
+)
+SOCKS_PROXY_UNSUPPORTED_MESSAGE = (
+    "SOCKS proxy configured but the socksio package is not installed; "
+    "use an HTTP(S) proxy or unset the SOCKS proxy setting"
+)
+_MODEL_NOT_CONFIGURED_MESSAGE = "OPENAI_LANGUAGE_MODEL or OPENAI_MODEL is not configured"
+
+# Exhausted quota or balance does not recover within a retry window. These
+# provider identifiers (error.code / error.type, compared case-insensitively)
+# mark it: OpenAI insufficient_quota, Moonshot exceeded_current_quota_error,
+# DashScope Arrearage / AllocationQuota.FreeTierOnly, and Zhipu business codes
+# 1113 (account in arrears), 1304 (daily call limit), 1308 (plan usage limit)
+# and 1309 (plan expired). HTTP 402 (DeepSeek "Insufficient Balance") always
+# counts. Rate-limit identifiers such as Throttling.AllocationQuota do not.
+# Providers whose identifiers mean something else are in _QUOTA_DIALECTS.
+_QUOTA_EXHAUSTED_IDENTIFIERS = frozenset(
+    {
+        "insufficient_quota",
+        "insufficient_balance",
+        "insufficient_credits",
+        "insufficient_funds",
+        "quota_exhausted",
+        "exceeded_current_quota",
+        "exceeded_current_quota_error",
+        "billing_hard_limit_reached",
+        "billing_not_active",
+        "payment_required",
+        "arrearage",
+        "allocationquota.freetieronly",
+        "1113",
+        "1304",
+        "1308",
+        "1309",
+    }
+)
+_QUOTA_EXHAUSTED_IDENTIFIER_FRAGMENTS = ("balance", "arrear", "billing", "insufficient_quota")
+_QUOTA_EXHAUSTED_TEXT_MARKERS = (
+    "insufficient balance",
+    "insufficient_balance",
+    "insufficient_quota",
+    "insufficient credits",
+    "credit balance is too low",
+    "exceeded your current quota",
+    "arrearage",
+    "in arrears",
+    # SiliconFlow and Volcengine Ark balance and spend-cap wording, which
+    # also identifies their errors when a gateway relays them.
+    "balance is insufficient",
+    "overdue balance",
+    "balance is overdue",
+    "safe experience mode",
+    "余额不足",
+    "欠费",
+    "额度不足",
+    "额度已用",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _QuotaDialect:
+    """How one provider reports an exhausted quota; applied only to its errors.
+
+    An error belongs to a dialect when its request went to one of ``hosts``,
+    or else when a relaying gateway passed on one of the provider's
+    ``relay_identifiers`` or ``relay_markers``. ``exhausted`` identifiers always
+    mean an exhausted quota, balance or plan. On HTTP 429 an ``ambiguous``
+    identifier means one only with an ``exhausted_markers`` phrase in the
+    message and is a temporary limit otherwise, whatever the global rules say.
+    """
+
+    hosts: tuple[str, ...]
+    exhausted: frozenset[str] = frozenset()
+    ambiguous: frozenset[str] = frozenset()
+    exhausted_markers: tuple[str, ...] = ()
+    relay_identifiers: frozenset[str] = frozenset()
+    relay_markers: tuple[str, ...] = ()
+
+
+_QUOTA_DIALECTS = (
+    # Alibaba Cloud Model Studio (DashScope) sends its token-rate (TPS/TPM)
+    # throttle as 429 insufficient_quota with OpenAI's "exceeded your current
+    # quota" text. Under that code only these messages name a used-up free or
+    # plan allowance; workspace budget stops and overdue bills are terminal.
+    _QuotaDialect(
+        hosts=("aliyuncs.com",),
+        exhausted=frozenset({"budgetlimitexceeded", "prepaidbilloverdue", "postpaidbilloverdue"}),
+        ambiguous=frozenset({"insufficient_quota", "throttling.allocationquota"}),
+        exhausted_markers=(
+            "free allocated quota exceeded",
+            "hour allocated quota exceeded",
+            "week allocated quota exceeded",
+            "month allocated quota exceeded",
+        ),
+        relay_identifiers=frozenset({"throttling.allocationquota"}),
+        relay_markers=("allocated quota exceeded", "error-code#token-limit"),
+    ),
+    # Volcengine Ark (and BytePlus ModelArk): spend caps ("Safe Experience
+    # Mode"), arrears and plan quotas. QuotaExceeded also names a transient
+    # task-queue limit, so it counts only for a used-up trial or plan window.
+    _QuotaDialect(
+        hosts=("volces.com", "bytepluses.com"),
+        exhausted=frozenset(
+            {
+                "setlimitexceeded",
+                "accountoverdueerror",
+                "operationdenied.serviceoverdue",
+                "accountquotaexceeded",
+                "quotaexceeded.agentplanquotaexceeded",
+            }
+        ),
+        ambiguous=frozenset({"quotaexceeded"}),
+        exhausted_markers=("free trial quota", "usage quota"),
+    ),
+    # SiliconFlow reports an empty balance as 403 with business code 30001.
+    _QuotaDialect(hosts=("siliconflow.cn", "siliconflow.com"), exhausted=frozenset({"30001"})),
+    # Zhipu weekly/monthly and 5-hour/7-day plan caps and lapsed enterprise plans.
+    _QuotaDialect(
+        hosts=("bigmodel.cn", "z.ai"),
+        exhausted=frozenset({"1310", "1314", "1316", "1317", "1318", "1319", "1320", "1321"}),
+    ),
+)
+_CONTEXT_LENGTH_IDENTIFIERS = frozenset(
+    {"context_length_exceeded", "model_context_window_exceeded", "string_above_max_length", "1261"}
+)
+_CONTEXT_LENGTH_TEXT_MARKERS = (
+    "context length",
+    "context_length",
+    "context window",
+    "maximum context",
+    "prompt is too long",
+    "input is too long",
+    "too many tokens",
+    "token limit",
+    "range of input length",
+    "上下文长度",
+    "超过最大长度",
+    "超出最大长度",
+)
+_PROVIDER_ERROR_TEXT_SCAN_CHARS = 8_192
+_PROVIDER_ERROR_IDENTIFIER_MAX_CHARS = 128
 
 
 @dataclass
@@ -166,6 +334,11 @@ class LLMClient:
     allow_custom_base_url: bool = False
     defaults: LLMDefaults = field(default_factory=lambda: DEFAULT_CONFIG.llm, repr=False)
     logical_call_timeout_s: float | None = None
+    # Provider compatibility switches (see LLMProfile). Defaults keep the
+    # strict OpenAI wire behavior.
+    accept_stop_with_tool_calls: bool = False
+    send_parallel_tool_calls: bool = True
+    send_strict_tools: bool = True
     _client: Any | None = field(default=None, init=False, repr=False)
     _async_client: Any | None = field(default=None, init=False, repr=False)
 
@@ -722,6 +895,7 @@ class LLMClient:
                 "parallel_tool_calls": parallel_tool_calls,
             }
         )
+        self._apply_tool_request_compatibility(payload)
         apply_provider_tools(payload, self.provider_tools, api="responses", enabled=provider_tools_enabled)
         provider_call = await self._create_response(payload)
         try:
@@ -790,6 +964,7 @@ class LLMClient:
     ) -> LLMCompletion:
         payload = self._chat_payload(messages=messages, temperature=temperature, max_tokens=max_tokens)
         payload.update({"tools": _chat_tools(tools), "tool_choice": "auto", "parallel_tool_calls": parallel_tool_calls})
+        self._apply_tool_request_compatibility(payload)
         apply_provider_tools(payload, self.provider_tools, api="chat", enabled=provider_tools_enabled)
         try:
             provider_call = await self._create_chat_completion(payload)
@@ -868,7 +1043,7 @@ class LLMClient:
             from openai import OpenAI
         except ImportError as exc:
             raise LLMError("The OpenAI Python SDK is not installed. Install it with `pip install openai`.") from exc
-        self._client = self._normalize_openai_sdk_client(OpenAI(**self._client_kwargs()))
+        self._client = self._normalize_openai_sdk_client(_construct_openai_sdk_client(OpenAI, self._client_kwargs()))
         return self._client
 
     def _async_client_or_raise(self) -> Any:
@@ -884,7 +1059,9 @@ class LLMClient:
         # profile client makes the next quantum reuse a transport owned by a
         # closed (or different worker) loop.  Keep explicitly injected clients
         # for tests/hosts, but scope real SDK clients to one request.
-        return self._normalize_openai_sdk_client(AsyncOpenAI(**self._client_kwargs()))
+        return self._normalize_openai_sdk_client(
+            _construct_openai_sdk_client(AsyncOpenAI, self._client_kwargs())
+        )
 
     @staticmethod
     def _normalize_openai_sdk_client(client: Any) -> Any:
@@ -957,7 +1134,7 @@ class LLMClient:
     def _client_kwargs(self) -> dict[str, Any]:
         self._validate_base_url_policy()
         if not self.model:
-            raise LLMError("OPENAI_LANGUAGE_MODEL or OPENAI_MODEL is not configured")
+            raise _host_llm_error(_MODEL_NOT_CONFIGURED_MESSAGE, LLM_MODEL_NOT_CONFIGURED_CODE)
         # Profile-registry and ``from_env`` callers pass a frozen credential
         # value together with ``inherit_ambient_openai_sdk_config=False``.  In
         # that mode a missing/empty value must remain missing: consulting the
@@ -967,7 +1144,7 @@ class LLMClient:
         if not api_key and self.inherit_ambient_openai_sdk_config:
             api_key = os.getenv(self.api_key_env)
         if not api_key:
-            raise LLMError(f"{self.api_key_env} is not configured")
+            raise _host_llm_error(f"{self.api_key_env} is not configured", LLM_CREDENTIALS_MISSING_CODE)
 
         kwargs: dict[str, Any] = {
             "timeout": self.timeout,
@@ -1008,7 +1185,7 @@ class LLMClient:
         responses_items: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if not self.model:
-            raise LLMError("OPENAI_LANGUAGE_MODEL or OPENAI_MODEL is not configured")
+            raise _host_llm_error(_MODEL_NOT_CONFIGURED_MESSAGE, LLM_MODEL_NOT_CONFIGURED_CODE)
         messages = self._responses_history_messages(
             messages, responses_items=responses_items, previous_response_id=previous_response_id,
         )
@@ -1119,7 +1296,7 @@ class LLMClient:
 
     def _chat_payload(self, messages: list[dict[str, Any]], temperature: float, max_tokens: int) -> dict[str, Any]:
         if not self.model:
-            raise LLMError("OPENAI_LANGUAGE_MODEL or OPENAI_MODEL is not configured")
+            raise _host_llm_error(_MODEL_NOT_CONFIGURED_MESSAGE, LLM_MODEL_NOT_CONFIGURED_CODE)
 
         payload: dict[str, Any] = {
             "model": self.model,
@@ -1193,7 +1370,11 @@ class LLMClient:
                 if not _is_openai_sdk_error(exc):
                     raise
                 last_error = exc
-                retry = self._compatibility_retry_payload(request, exc, api=api)
+                retry = (
+                    None
+                    if _is_quota_exhausted_openai_sdk_error(exc)
+                    else self._compatibility_retry_payload(request, exc, api=api)
+                )
                 if retry is None:
                     raise _openai_sdk_request_error(exc) from exc
                 removed_options.update(
@@ -1474,7 +1655,12 @@ class LLMClient:
                 finish_reason,
                 diagnostic_type="ProviderFinishReason",
             )
-        if tool_calls and finish_reason not in {None, "tool_calls", "function_call"}:
+        accepted_tool_finish_reasons = (
+            _CHAT_TOOL_FINISH_REASONS | {"stop"}
+            if self.accept_stop_with_tool_calls
+            else _CHAT_TOOL_FINISH_REASONS
+        )
+        if tool_calls and finish_reason not in accepted_tool_finish_reasons:
             raise llm_provider_failure_error(
                 finish_reason,
                 diagnostic_type="ProviderFinishReason",
@@ -1540,9 +1726,10 @@ class LLMClient:
 
     def _validate_base_url_policy(self) -> None:
         if self.base_url and not _is_openai_base_url(self.base_url) and not self.allow_custom_base_url:
-            raise LLMError(
+            raise _host_llm_error(
                 "OPENAI_BASE_URL points to a custom endpoint; pass allow_custom_base_url=True "
-                "or set AGENT_LIBOS_ALLOW_CUSTOM_LLM_BASE_URL=1 in the host environment"
+                "or set AGENT_LIBOS_ALLOW_CUSTOM_LLM_BASE_URL=1 in the host environment",
+                LLM_CUSTOM_BASE_URL_DISABLED_CODE,
             )
 
     def _text_config(self, json_mode: bool) -> dict[str, Any]:
@@ -1711,6 +1898,14 @@ class LLMClient:
     def _parallel_tool_calls(self, value: bool | None) -> bool:
         selected = self.parallel_tool_calls if value is None else value
         return bool(selected)
+
+    def _apply_tool_request_compatibility(self, payload: dict[str, Any]) -> None:
+        """Omit tool request fields a compatible provider rejects (profile opt-in)."""
+
+        if not self.send_parallel_tool_calls:
+            payload.pop("parallel_tool_calls", None)
+        if not self.send_strict_tools and isinstance(payload.get("tools"), list):
+            payload["tools"] = _tools_without_strict(payload["tools"])
 
     def _should_fallback_to_chat(self, exc: Exception) -> bool:
         status_code = getattr(exc, "status_code", None)
@@ -2523,8 +2718,9 @@ def llm_provider_failure_error(
         if transient or isinstance(source, LLMTransientError)
         else LLMError
     )
+    code = _provider_failure_code(source)
     wrapped = error_class("LLM provider failure")
-    public_error = public_error_envelope(wrapped, code="llm_error")
+    public_error = public_error_envelope(wrapped, code=code)
     # Cache the public envelope before replacing ``args`` so every downstream
     # boundary observes exactly the same correlation identifier.
     wrapped.args = (public_error["message"],)
@@ -2549,7 +2745,236 @@ def llm_provider_failure_error(
         _PROVIDER_FAILURE_OBSERVATION_ATTR,
         observation,
     )
+    object.__setattr__(wrapped, _FAILURE_CODE_ATTR, code)
     return wrapped
+
+
+def llm_failure_code(error: BaseException) -> str | None:
+    """Return the Host failure code an LLM error carries, if any.
+
+    Reads only the Host-set attribute, never exception text or extension
+    properties, so it is safe on any exception.
+    """
+
+    try:
+        code = object.__getattribute__(error, _FAILURE_CODE_ATTR)
+    except Exception:
+        return None
+    return code if isinstance(code, str) and code in LLM_FAILURE_CODES else None
+
+
+def _host_llm_error(message: str, code: str) -> LLMError:
+    """Mint a Host-authored LLMError that keeps ``code`` as its public identity.
+
+    ``str()`` stays the actionable Host message. The public envelope is cached
+    immediately, and :func:`llm_provider_failure_error` copies the code onto
+    any text-free wrapper, so durable records and failure hints see it.
+    """
+
+    error = LLMError(message)
+    object.__setattr__(error, _FAILURE_CODE_ATTR, code)
+    public_error_envelope(error, code=code)
+    return error
+
+
+def _provider_failure_code(source: object) -> str:
+    if not isinstance(source, BaseException):
+        return LLM_ERROR_CODE
+    host_code = llm_failure_code(source)
+    if host_code is not None:
+        return host_code
+    if isinstance(source, Exception) and _is_openai_sdk_error(source):
+        if _is_quota_exhausted_openai_sdk_error(source):
+            return LLM_QUOTA_EXHAUSTED_CODE
+        if _is_context_length_openai_sdk_error(source):
+            return LLM_CONTEXT_LENGTH_EXCEEDED_CODE
+    return LLM_ERROR_CODE
+
+
+def provider_failure_code(source: object) -> str:
+    """Return the public failure code for a Host LLM error or raw SDK error.
+
+    One of :data:`LLM_FAILURE_CODES`; ``llm_error`` when nothing more specific
+    applies. Provider text is only scanned in-process, never returned.
+    """
+
+    return _provider_failure_code(source)
+
+
+def provider_text_failure_code(text: object) -> str | None:
+    """Classify free provider/diagnostic text as quota or context-length.
+
+    Returns ``llm_quota_exhausted``, ``llm_context_length_exceeded`` or None.
+    Only keyword checks run here; the text is never copied into the result.
+    """
+
+    if not isinstance(text, str) or not text:
+        return None
+    lowered = text[:_PROVIDER_ERROR_TEXT_SCAN_CHARS].lower()
+    if any(marker in lowered for marker in _QUOTA_EXHAUSTED_TEXT_MARKERS):
+        return LLM_QUOTA_EXHAUSTED_CODE
+    if any(marker in lowered for marker in _CONTEXT_LENGTH_TEXT_MARKERS):
+        return LLM_CONTEXT_LENGTH_EXCEEDED_CODE
+    return None
+
+
+def _provider_error_identifiers(exc: BaseException) -> frozenset[str]:
+    """Lower-cased provider ``code``/``type`` identifiers of an SDK error."""
+
+    values: list[object] = [getattr(exc, "code", None), getattr(exc, "type", None)]
+    pending: list[object] = [getattr(exc, "body", None)]
+    for _ in range(4):
+        if not pending:
+            break
+        body = pending.pop(0)
+        if isinstance(body, list):
+            pending.extend(item for item in body[:4] if isinstance(item, (dict, list)))
+            continue
+        if not isinstance(body, dict):
+            continue
+        values.extend(body.get(key) for key in ("code", "type", "status"))
+        nested = body.get("error")
+        if isinstance(nested, (dict, list)):
+            pending.append(nested)
+    identifiers: set[str] = set()
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            continue
+        selected = str(value).strip().lower()
+        if selected and len(selected) <= _PROVIDER_ERROR_IDENTIFIER_MAX_CHARS:
+            identifiers.add(selected)
+    return frozenset(identifiers)
+
+
+def _provider_error_text(exc: BaseException) -> str:
+    """Bounded lower-cased SDK error text for in-process keyword checks only."""
+
+    parts = [_safe_provider_diagnostic_text(exc)[:_PROVIDER_ERROR_TEXT_SCAN_CHARS]]
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        message = body.get("message")
+        if isinstance(message, str):
+            parts.append(message[:_PROVIDER_ERROR_TEXT_SCAN_CHARS])
+    return " ".join(parts).lower()
+
+
+def _is_quota_exhausted_openai_sdk_error(exc: BaseException) -> bool:
+    """Exhausted quota, balance or plan: never retried, reported as quota."""
+
+    status_code = getattr(exc, "status_code", None)
+    if status_code == 402:
+        return True
+    if isinstance(status_code, int) and not 400 <= status_code <= 499:
+        return False
+    identifiers = _provider_error_identifiers(exc)
+    text = _provider_error_text(exc)
+    dialect = _quota_dialect(exc, identifiers, text)
+    verdict = None if dialect is None else _dialect_quota_verdict(dialect, identifiers, text, status_code)
+    if verdict is not None:
+        return verdict
+    if identifiers & _QUOTA_EXHAUSTED_IDENTIFIERS or any(
+        fragment in identifier
+        for identifier in identifiers
+        for fragment in _QUOTA_EXHAUSTED_IDENTIFIER_FRAGMENTS
+    ):
+        return True
+    if not isinstance(status_code, int):
+        return False
+    return any(marker in text for marker in _QUOTA_EXHAUSTED_TEXT_MARKERS)
+
+
+def _quota_dialect(exc: BaseException, identifiers: frozenset[str], text: str) -> _QuotaDialect | None:
+    """The provider dialect of an error: by request host, else by relayed code or wording."""
+
+    host = _provider_error_host(exc)
+    for dialect in _QUOTA_DIALECTS:
+        if any(host == suffix or host.endswith("." + suffix) for suffix in dialect.hosts):
+            return dialect
+    for dialect in _QUOTA_DIALECTS:
+        if identifiers & dialect.relay_identifiers or any(marker in text for marker in dialect.relay_markers):
+            return dialect
+    return None
+
+
+def _dialect_quota_verdict(
+    dialect: _QuotaDialect,
+    identifiers: frozenset[str],
+    text: str,
+    status_code: object,
+) -> bool | None:
+    """True or False when the dialect decides; None leaves it to the global rules."""
+
+    if identifiers & dialect.exhausted:
+        return True
+    if status_code == 429 and identifiers & dialect.ambiguous:
+        return any(marker in text for marker in dialect.exhausted_markers)
+    return None
+
+
+def _provider_error_host(exc: BaseException) -> str:
+    """Lower-cased host of the request an SDK error answers; empty when unknown.
+
+    The request is the Host's own (built from the configured base URL), so the
+    host is endpoint configuration, not provider-authored text.
+    """
+
+    try:
+        host = exc.request.url.host  # type: ignore[attr-defined]
+    except Exception:
+        return ""
+    return host.lower().rstrip(".") if isinstance(host, str) else ""
+
+
+def _is_context_length_openai_sdk_error(exc: BaseException) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    if status_code not in {400, 413, 422}:
+        return False
+    if status_code == 413 or _provider_error_identifiers(exc) & _CONTEXT_LENGTH_IDENTIFIERS:
+        return True
+    text = _provider_error_text(exc)
+    return any(marker in text for marker in _CONTEXT_LENGTH_TEXT_MARKERS)
+
+
+def _construct_openai_sdk_client(factory: Any, kwargs: dict[str, Any]) -> Any:
+    """Build an SDK client, naming a SOCKS proxy that httpx cannot use."""
+
+    try:
+        return factory(**kwargs)
+    except ImportError as exc:
+        if "socksio" not in _safe_provider_diagnostic_text(exc).lower():
+            raise
+        raise _host_llm_error(SOCKS_PROXY_UNSUPPORTED_MESSAGE, LLM_SOCKS_PROXY_UNSUPPORTED_CODE) from exc
+
+
+def socks_proxy_without_socksio(
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Return the proxy key (``all``, ``https``, ...) of an unusable SOCKS proxy.
+
+    Mirrors how httpx reads proxies (``urllib.request.getproxies``, where
+    ``NO_PROXY=*`` disables them). Returns None when socksio is importable or
+    no SOCKS proxy applies. The proxy URL itself is never returned, because it
+    can embed credentials.
+    """
+
+    if importlib.util.find_spec("socksio") is not None:
+        return None
+    if environ is None:
+        proxies = urllib.request.getproxies()
+    else:
+        proxies = {}
+        for name, value in environ.items():
+            lowered = name.lower()
+            if value and lowered.endswith("_proxy"):
+                proxies[lowered[: -len("_proxy")]] = value
+    no_proxy = str(proxies.get("no", "") or "")
+    if "*" in {item.strip() for item in no_proxy.split(",")}:
+        return None
+    for key in ("all", "https", "http"):
+        value = proxies.get(key)
+        if isinstance(value, str) and value.strip().lower().startswith("socks"):
+            return key
+    return None
 
 
 def llm_error_internal_observation(
@@ -2618,6 +3043,10 @@ def _should_retry_openai_sdk_error(exc: Exception) -> bool:
     if isinstance(status_code, int) and 300 <= status_code <= 399:
         # Redirects are disabled at the transport and remain terminal even if a
         # compatible endpoint tries to override retry policy with a header.
+        return False
+    if _is_quota_exhausted_openai_sdk_error(exc):
+        # An exhausted quota or balance (often reported as 429) does not
+        # recover within a retry window, whatever x-should-retry says.
         return False
     retry_directive = _openai_error_header(exc, "x-should-retry")
     if retry_directive is not None:

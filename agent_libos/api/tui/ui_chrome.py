@@ -53,6 +53,43 @@ def display_path(path: str, limit: int | None = None) -> str:
     return shown
 
 
+def _count(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def usage_figures(state: dict[str, Any]) -> dict[str, int] | None:
+    """Provider-reported usage of the latest turn when present, else the Runtime's counters."""
+    reported = state.get("usage_reported")
+    if isinstance(reported, dict) and (_count(reported.get("calls")) or _count(reported.get("total_tokens"))):
+        return {"calls": _count(reported.get("calls")), "tokens": _count(reported.get("total_tokens")),
+                "prompt": _count(reported.get("prompt_tokens")),
+                "completion": _count(reported.get("completion_tokens")),
+                "cached": _count(reported.get("cached_tokens")), "reported": 1}
+    usage = state.get("usage")
+    if isinstance(usage, dict) and (_count(usage.get("tokens")) or _count(usage.get("calls"))):
+        return {"calls": _count(usage.get("calls")), "tokens": _count(usage.get("tokens")), "reported": 0}
+    return None
+
+
+def usage_total(figures: dict[str, int], chinese: bool) -> str:
+    """Tokens and model calls, for example ``12.3K tokens · 3 calls``."""
+    tokens, calls = compact_number(figures["tokens"]), figures["calls"]
+    if chinese:
+        return f"{tokens} token · {calls} 次调用"
+    return f"{tokens} tokens · {calls} {'call' if calls == 1 else 'calls'}"
+
+
+def usage_split(figures: dict[str, int], chinese: bool) -> str:
+    """Input, output and cached tokens as the provider reported them; empty otherwise."""
+    if not figures.get("reported"):
+        return ""
+    parts = [("输入 " if chinese else "in ") + compact_number(figures["prompt"]),
+             ("输出 " if chinese else "out ") + compact_number(figures["completion"])]
+    if figures.get("cached"):
+        parts.append(("缓存 " if chinese else "cached ") + compact_number(figures["cached"]))
+    return " · ".join(parts)
+
+
 class Sidebar(VerticalScroll):
     """Session context beside the transcript on wide terminals."""
 
@@ -71,10 +108,11 @@ class Sidebar(VerticalScroll):
     Sidebar .sidebar-footer { color: $text-muted; height: auto; margin-top: 1; }
     """
 
-    def __init__(self, translate: Callable[[str, str], str], chinese: bool) -> None:
+    def __init__(self, translate: Callable[[str, str], str], chinese: bool, product_name: str = "") -> None:
         super().__init__(id="sidebar")
         self.t = translate
         self.chinese = chinese
+        self.product_name = product_name
         self.heading = Static("", classes="sidebar-title", markup=False)
         self.context = Static("", classes="sidebar-text", markup=False)
         self.turns = OptionList(id="sidebar-turns", markup=False, compact=True)
@@ -94,13 +132,12 @@ class Sidebar(VerticalScroll):
 
     def update_state(self, state: dict[str, Any], title: str, model: str, version: str) -> None:
         self.heading.update(Text(title))
-        usage = state.get("usage") or {}
+        figures = usage_figures(state)
         context = Text(model)
-        if usage.get("tokens") or usage.get("calls"):
-            tokens, calls = compact_number(int(usage.get("tokens", 0))), int(usage.get("calls", 0))
-            context.append("\n" + (f"{tokens} token · {calls} 次调用" if self.chinese
-                                   else f"{tokens} tokens · {calls} {'call' if calls == 1 else 'calls'}"),
-                           style="dim")
+        if figures is not None:
+            context.append("\n" + usage_total(figures, self.chinese), style="dim")
+            if split := usage_split(figures, self.chinese):
+                context.append("\n" + split, style="dim")
         else:
             context.append("\n" + self.t("No model calls yet", "尚无模型调用"), style="dim")
         self.context.update(context)
@@ -130,7 +167,9 @@ class Sidebar(VerticalScroll):
         project.append(self.t("Trusted", "已信任") if trusted else self.t("Untrusted project", "项目未获信任"),
                        style="dim" if trusted else "yellow")
         self.project.update(project)
-        self.footer.update(Text(f"Agent libOS {version}", style="dim"))
+        name = terminal_text(self.product_name, multiline=False)
+        engine = f"Agent libOS {version}"
+        self.footer.update(Text(f"{name} · {engine}" if name and name != "Agent libOS" else engine, style="dim"))
 
     @on(OptionList.OptionSelected, "#sidebar-turns")
     def open_turn(self, event: OptionList.OptionSelected) -> None:
@@ -140,12 +179,30 @@ class Sidebar(VerticalScroll):
 
 
 class Home(Vertical):
-    """The empty-session wordmark above the composer."""
+    """The empty-session wordmark (or a product's title) above the composer."""
 
     DEFAULT_CSS = """
     Home { height: auto; width: 100%; align-horizontal: center; margin-bottom: 1; }
     Home > Static { width: auto; height: auto; }
+    Home #home-text { max-width: 75; color: $text-muted; margin-top: 1; }
+    Home #home-tip { max-width: 75; color: $text-muted; margin-top: 1; }
     """
 
     def compose(self) -> ComposeResult:
-        yield Static(wordmark(), id="wordmark")
+        yield Static(wordmark(), id="wordmark", markup=False)
+        yield Static("", id="home-text", markup=False)
+        yield Static("", id="home-tip", markup=False)
+
+    def on_mount(self) -> None:
+        for name in ("#home-text", "#home-tip"):
+            self.query_one(name).display = False
+
+    def set_product(self, title: list[str] | None, text: str | None, tip: str = "") -> None:
+        """Show a product's title lines and introduction; None keeps the stock wordmark."""
+        lines = [terminal_text(str(line), multiline=False) for line in title or []]
+        self.query_one("#wordmark", Static).update(Text("\n".join(lines), style="bold") if lines else wordmark())
+        for name, value in (("#home-text", text), ("#home-tip", tip)):
+            widget = self.query_one(name, Static)
+            shown = terminal_text(value).strip("\n") if isinstance(value, str) else ""
+            widget.update(Text(shown))
+            widget.display = bool(shown)

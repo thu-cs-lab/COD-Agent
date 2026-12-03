@@ -1,0 +1,251 @@
+name: cod-agent windows install
+
+# Installs the course-files bundle on real Windows runners as a student
+# would: the zip is built from this commit (with the synthetic test docs
+# index, never the course's own documents), extracted into a folder whose path
+# has a space and Chinese characters, marked with the Mark of the Web like a
+# browser download, and installed through install.cmd (cmd.exe -> Windows
+# PowerShell 5.1) on x64 and ARM64, and with PowerShell 7 running install.ps1.
+
+on:
+  push:
+    paths:
+      - "install/**"
+      - "cod_agent/**"
+      - "scripts/build_cod_agent_release.py"
+      - "docs/cod-agent/student-guide.md"
+      - "tests/fixtures/cod_agent/docs/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/cod-agent-windows-install.yml"
+  pull_request:
+    paths:
+      - "install/**"
+      - "cod_agent/**"
+      - "scripts/build_cod_agent_release.py"
+      - "docs/cod-agent/student-guide.md"
+      - "tests/fixtures/cod_agent/docs/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/cod-agent-windows-install.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: cod-agent-windows-install-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    name: build bundle
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.32"
+
+      - name: Install release build tools
+        run: uv sync --frozen --no-dev --group release
+
+      - name: Build the course-files bundle
+        # The synthetic docs fixture stands in for the course docs index: this
+        # repository and its artifacts are public, the course documents are not.
+        run: >-
+          uv run --frozen --no-dev --group release
+          python scripts/build_cod_agent_release.py
+          --docs-index tests/fixtures/cod_agent/docs/search_index.json
+          --out "$RUNNER_TEMP/cod-agent-release"
+
+      - name: Keep the zip for the install jobs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cod-agent-bundle-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cod-agent-release/COD-Agent-*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  install:
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x64, install.cmd + Windows PowerShell 5.1
+            runner: windows-latest
+            host: cmd
+          - name: x64, PowerShell 7, non-ASCII COD_AGENT_HOME
+            runner: windows-latest
+            host: pwsh
+          - name: ARM64, install.cmd + Windows PowerShell 5.1
+            runner: windows-11-arm
+            host: cmd
+
+    name: install (${{ matrix.name }})
+
+    env:
+      # Hosted runners are outside mainland China: use the official sources
+      # instead of the TUNA/NJU defaults (values set here win, as for students).
+      UV_DEFAULT_INDEX: https://pypi.org/simple
+      UV_PYTHON_INSTALL_MIRROR: https://github.com/astral-sh/python-build-standalone/releases/download
+
+    steps:
+      - name: Download the bundle
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: cod-agent-bundle-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/download
+
+      - name: Extract the zip as a student would
+        shell: pwsh
+        run: |
+          $zip = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'download') -Filter 'COD-Agent-*.zip')
+          if ($zip.Count -ne 1) { throw "expected one bundle zip, found $($zip.Count)" }
+          # A Downloads folder with a space and Chinese characters in its path.
+          $target = Join-Path $env:RUNNER_TEMP ('Student ' + [char]0x4E0B + [char]0x8F7D)
+          Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $target
+          $bundle = Join-Path $target $zip[0].BaseName
+          foreach ($name in @('install.cmd', 'install.ps1', 'README.txt', 'course-docs\search_index.json')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $bundle $name) -PathType Leaf)) { throw "$name is missing from $bundle" }
+          }
+          # Browsers mark a download with the Mark of the Web, and "Extract all" copies it to every file.
+          Get-ChildItem -LiteralPath $bundle -Recurse -File | ForEach-Object {
+            Set-Content -LiteralPath $_.FullName -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3"
+          }
+          "BUNDLE_DIR=$bundle" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Describe the runner
+        shell: pwsh
+        run: |
+          Write-Host "OS: $([Environment]::OSVersion.VersionString); arch: $env:PROCESSOR_ARCHITECTURE"
+          Write-Host "Windows PowerShell: $(powershell -NoProfile -Command '$PSVersionTable.PSVersion.ToString()')"
+          $uv = Get-Command uv -ErrorAction SilentlyContinue
+          if ($uv) { Write-Host "uv already on PATH: $($uv.Source)" } else { Write-Host 'uv is not on PATH (the installer bootstraps it)' }
+
+      - name: Point COD_AGENT_HOME at a non-ASCII folder with a space
+        if: matrix.host == 'pwsh'
+        shell: pwsh
+        run: |
+          $home2 = Join-Path $env:RUNNER_TEMP ("COD " + [char]0x6D4B + [char]0x8BD5)
+          New-Item -ItemType Directory -Force -Path $home2 | Out-Null
+          "COD_AGENT_HOME=$home2" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install as a student would (install.cmd -> Windows PowerShell 5.1)
+        if: matrix.host == 'cmd'
+        shell: cmd
+        env:
+          COD_AGENT_NO_PAUSE: "1"
+        run: |
+          call "%BUNDLE_DIR%\install.cmd"
+          if errorlevel 1 exit /b 1
+
+      - name: Install with PowerShell 7 (install.ps1)
+        if: matrix.host == 'pwsh'
+        shell: pwsh
+        run: |
+          pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:BUNDLE_DIR 'install.ps1')
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 exited with $LASTEXITCODE" }
+
+      - name: Check the installed command
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:USERPROFILE '.local\bin'
+          $exe = Join-Path $bin 'cod-agent.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "cod-agent.exe is missing from $bin" }
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          $onPath = @($userPath -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ieq $bin) })
+          if (-not $onPath) { throw "the user PATH does not contain ${bin}: $userPath" }
+          "$bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "cod-agent --version exited with $LASTEXITCODE" }
+
+      - name: Check that the bundled docs index was imported
+        shell: pwsh
+        run: |
+          $cache = if ($env:COD_AGENT_HOME) { Join-Path $env:COD_AGENT_HOME 'cache' } else { Join-Path $env:LOCALAPPDATA 'COD-Agent\Cache' }
+          $meta = Join-Path $cache 'docs\meta.json'
+          if (-not (Test-Path -LiteralPath $meta -PathType Leaf)) { throw "no docs cache at $meta" }
+          $metaText = Get-Content -LiteralPath $meta -Raw -Encoding utf8
+          $record = $metaText | ConvertFrom-Json
+          if ($record.pages -ne 9 -or $record.sections -ne 19) { throw "unexpected docs cache: $metaText" }
+          # Compare the raw strings: ConvertFrom-Json in PowerShell 7 turns ISO times into DateTime values.
+          $pattern = '"fetched_at":\s*"([^"]+)"'
+          $cached = [regex]::Match($metaText, $pattern).Groups[1].Value
+          $sourceText = Get-Content -LiteralPath (Join-Path $env:BUNDLE_DIR 'course-docs\source.json') -Raw -Encoding utf8
+          $bundled = [regex]::Match($sourceText, $pattern).Groups[1].Value
+          if (-not $bundled -or $cached -ne $bundled) { throw "the cache says fetched_at '$cached', the bundle '$bundled'" }
+
+      - name: Run the non-interactive commands in a lab folder
+        shell: pwsh
+        # No PYTHONUTF8: students run with the ANSI code page, so text files
+        # COD-Agent writes without an explicit encoding would fail here.
+        run: |
+          $lab = Join-Path $env:RUNNER_TEMP 'lab3'
+          New-Item -ItemType Directory -Force -Path $lab | Out-Null
+          Set-Location $lab
+          git init -q
+          cod-agent --help
+          if ($LASTEXITCODE -ne 0) { throw "cod-agent --help exited with $LASTEXITCODE" }
+          cod-agent doctor --no-model
+          if ($LASTEXITCODE -ne 0) { throw "cod-agent doctor exited with $LASTEXITCODE" }
+          cod-agent docs status
+          if ($LASTEXITCODE -ne 0) { throw "cod-agent docs status exited with $LASTEXITCODE" }
+          cod-agent report
+          if ($LASTEXITCODE -ne 0) { throw "cod-agent report exited with $LASTEXITCODE" }
+          $reports = @(Get-ChildItem -LiteralPath (Join-Path $lab '.cod-agent\reports') -Filter '*.md')
+          if ($reports.Count -ne 1) { throw "expected one exported report, found $($reports.Count)" }
+          $ignored = git status --porcelain --untracked-files=all
+          if ($ignored) { throw ".cod-agent/ shows up in git status: $ignored" }
+          'sk-test-0123456789' | cod-agent setup --base-url https://api.example.com/v1 --model example-chat --key-stdin --no-test
+          if ($LASTEXITCODE -ne 0) { throw "cod-agent setup exited with $LASTEXITCODE" }
+          cod-agent doctor --no-model
+          if ($LASTEXITCODE -ne 0) { throw "cod-agent doctor exited with $LASTEXITCODE after setup" }
+
+      - name: Install again over the first install (update path)
+        if: matrix.host == 'cmd'
+        shell: cmd
+        env:
+          COD_AGENT_NO_PAUSE: "1"
+        run: |
+          call "%BUNDLE_DIR%\install.cmd"
+          if errorlevel 1 exit /b 1
+
+      - name: Run install.cmd without the rest of the bundle (opened inside the zip)
+        if: matrix.host == 'cmd'
+        shell: pwsh
+        run: |
+          $alone = Join-Path $env:RUNNER_TEMP 'Temp1_COD-Agent.zip'
+          New-Item -ItemType Directory -Force -Path $alone | Out-Null
+          Copy-Item -LiteralPath (Join-Path $env:BUNDLE_DIR 'install.cmd') -Destination $alone
+          $env:COD_AGENT_NO_PAUSE = '1'
+          & cmd.exe /d /c (Join-Path $alone 'install.cmd')
+          if ($LASTEXITCODE -ne 1) { throw "install.cmd without install.ps1 exited with $LASTEXITCODE, expected 1" }
+          # The runner ends a pwsh step with `exit $LASTEXITCODE`, so the expected 1 would fail it.
+          exit 0
+
+      - name: Uninstall as the student guide says
+        shell: pwsh
+        run: |
+          $uv = Get-Command uv -ErrorAction SilentlyContinue
+          $uvExe = if ($uv) { $uv.Source } else { Join-Path $env:USERPROFILE '.local\bin\uv.exe' }
+          & $uvExe tool uninstall agent-libos
+          if ($LASTEXITCODE -ne 0) { throw "uv tool uninstall exited with $LASTEXITCODE" }
+          if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.local\bin\cod-agent.exe')) {
+            throw 'cod-agent.exe is still installed after uv tool uninstall'
+          }

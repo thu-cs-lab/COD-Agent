@@ -73,9 +73,10 @@ desktop = [
 agent-libos = "agent_libos.api.cli:cli"
 agent-libos-gui-server = "agent_libos.api.gui.server:main"
 agent-libos-migrate-tool-groups = "agent_libos.storage.tool_skill_migration:cli"
+cod-agent = "cod_agent.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["agent_libos"]
+packages = ["agent_libos", "cod_agent"]
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -88,6 +89,8 @@ include = [
     "/SECURITY.md",
     "/agent_libos",
     "/benchmarks",
+    "/cod_agent",
+    "/install",
     "/config.yaml",
     "/docs",
     "/examples",

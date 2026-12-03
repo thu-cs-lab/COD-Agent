@@ -100,6 +100,7 @@ PY
 | `runtime.payload_retention_page_hard_limit` | `StrictInt` | `1000` | — |
 | `runtime.process_terminal_cleanup_recovery_page_size` | `StrictInt` | `500` | — |
 | `runtime.process_terminal_cleanup_recovery_page_hard_limit` | `StrictInt` | `5000` | — |
+| `runtime.coding_image_source` | `Literal['builtin', 'host']` | `"builtin"` | — |
 
 ## `gui`
 
@@ -125,6 +126,11 @@ PY
 | `gui.tui_history_page_size` | `StrictInt` | `8` | — |
 | `gui.tui_input_history_limit` | `StrictInt` | `50` | — |
 | `gui.tui_theme` | `str` | `"textual-dark"` | — |
+| `gui.tui_language` | `Literal['zh', 'en'] \| None` | `null` | — |
+| `gui.tui_turn_tool_budget` | `StrictInt \| None` | `null` | — |
+| `gui.tui_turn_llm_call_budget` | `StrictInt \| None` | `null` | — |
+| `gui.tui_model_auto_retries` | `StrictInt` | `0` | — |
+| `gui.tui_model_retry_backoff_s` | `tuple[StrictFloat, ...]` | `[5.0, 20.0]` | seconds |
 
 ## `capability`
 
@@ -239,6 +245,10 @@ PY
 | `llm.profiles.<key>.context_window_tokens` | `int \| None` | `null` | tokens |
 | `llm.profiles.<key>.allow_custom_base_url` | `bool` | `false` | — |
 | `llm.profiles.<key>.logical_call_timeout_s` | `StrictFloat \| None` | `null` | seconds |
+| `llm.profiles.<key>.accept_stop_with_tool_calls` | `bool` | `false` | — |
+| `llm.profiles.<key>.send_parallel_tool_calls` | `bool` | `true` | — |
+| `llm.profiles.<key>.send_strict_tools` | `bool` | `true` | — |
+| `llm.profiles.<key>.reserved_completion_tokens` | `StrictInt \| None` | `null` | tokens |
 | `llm.temperature` | `StrictFloat` | `0.2` | — |
 | `llm.max_tokens` | `StrictInt` | `16384` | tokens |
 | `llm.max_input_tokens_per_call` | `StrictInt` | `245760` | tokens |
@@ -369,6 +379,8 @@ PY
 | `shell.blacklist.<item>.argv` | `tuple[str, ...]` | `required` | — |
 | `shell.blacklist.<item>.match` | `Literal['exact', 'prefix']` | `"exact"` | — |
 | `shell.blacklist.<item>.description` | `str` | `""` | — |
+| `shell.env_passthrough` | `tuple[str, ...]` | `[]` | — |
+| `shell.child_home` | `str \| None` | `null` | — |
 
 ## `git`
 

@@ -61,6 +61,11 @@ class TextMatchNotUnique(SourceError):
     pass
 
 
+# Display-only fallback for legacy Chinese text files (GBK and GB2312 are
+# subsets of GB18030). Edits always require strict UTF-8.
+DISPLAY_FALLBACK_ENCODING = "gb18030"
+
+
 def source_lines(text: str) -> list[str]:
     """Git-style lines delimited by LF, preserving CRLF and any final partial line."""
     return StringIO(text, newline="\n").readlines()
@@ -71,6 +76,15 @@ class Source:
     path: str
     text: str
     sha256: str
+    # Codec of ``text``. Anything other than UTF-8 came from the display
+    # fallback and must never be written back.
+    encoding: str = "utf-8"
+
+    @property
+    def decoded_as(self) -> str | None:
+        """Display marker for text decoded with the fallback codec, else None."""
+
+        return None if self.encoding == "utf-8" else self.encoding
 
     def window(self, first: int, count: int, *, require_end: bool = False) -> tuple[list[str], int | None]:
         rows = source_lines(self.text)
@@ -81,8 +95,22 @@ class Source:
 
 
 def read_source(
-    filesystem: Any, pid: str, path: str, cwd: str, max_bytes: int, *, require_complete: bool = False
+    filesystem: Any,
+    pid: str,
+    path: str,
+    cwd: str,
+    max_bytes: int,
+    *,
+    require_complete: bool = False,
+    display_fallback: bool = False,
 ) -> Source:
+    """Read one complete text file.
+
+    ``display_fallback`` lets a non-UTF-8 file that is valid GB18030 (GBK)
+    be shown read-only; the returned ``Source.encoding`` then names that codec.
+    Without it, and always for edits, non-UTF-8 text is refused.
+    """
+
     options = {"require_complete": True} if require_complete else {}
     try:
         observed = filesystem.read_bytes(pid, path, cwd=cwd, max_bytes=max_bytes, **options)
@@ -92,11 +120,19 @@ def read_source(
         raise FileExceedsReadLimit("file exceeds the Host read limit")
     if b"\0" in observed.content:
         raise BinaryFile("binary file")
+    digest = hashlib.sha256(observed.content).hexdigest()
     try:
         text = observed.content.decode("utf-8")
     except UnicodeDecodeError as exc:
+        if display_fallback:
+            try:
+                fallback_text = observed.content.decode(DISPLAY_FALLBACK_ENCODING)
+            except UnicodeDecodeError:
+                pass
+            else:
+                return Source(observed.path, fallback_text, digest, encoding=DISPLAY_FALLBACK_ENCODING)
         raise FileIsNotUTF8("file is not UTF-8 text") from exc
-    return Source(observed.path, text, hashlib.sha256(observed.content).hexdigest())
+    return Source(observed.path, text, digest)
 
 
 def _remaining_read_bytes(resources: Any, pid: str) -> int | None:
@@ -111,11 +147,16 @@ def _read_limit(resources: Any, pid: str, ceiling: int) -> int:
     return ceiling if remaining is None else min(ceiling, remaining)
 
 
-def read_coding_source(runtime: Any, pid: str, path: str, cwd: str) -> Source:
+def read_coding_source(
+    runtime: Any, pid: str, path: str, cwd: str, *, display_fallback: bool = False
+) -> Source:
     hard_limit = runtime.config.tools.filesystem_read_hard_limit_bytes
     ceiling = _read_limit(runtime.resources, pid, hard_limit)
     try:
-        return read_source(runtime.filesystem, pid, path, cwd, ceiling, require_complete=True)
+        return read_source(
+            runtime.filesystem, pid, path, cwd, ceiling,
+            require_complete=True, display_fallback=display_fallback,
+        )
     except FileExceedsReadLimit as exc:
         if ceiling == hard_limit:
             raise
@@ -152,6 +193,7 @@ def _matches_file_glob(path: PurePosixPath, pattern: str) -> bool:
 
 def edit_source(runtime: Any, pid: str, cwd: str, path: str, digest: str, old: str, new: str) -> dict:
     limits = runtime.config.tools
+    # Strict UTF-8 only: a display-fallback decode must never be written back.
     source = read_coding_source(runtime, pid, path, cwd)
     if source.sha256 != digest:
         raise FileVersionChanged("file version changed; read the affected lines again")

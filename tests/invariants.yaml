@@ -3991,6 +3991,9 @@
         "tests/runtime/test_llm_usage_reservations.py::test_inconsistent_provider_usage_charges_maximum_before_tool_dispatch[6]",
         "tests/runtime/test_llm_usage_reservations.py::test_inconsistent_provider_usage_charges_maximum_before_tool_dispatch[8]",
         "tests/runtime/test_llm_usage_reservations.py::test_malformed_usage_is_not_treated_as_compatible_missing_usage",
+        "tests/runtime/test_llm_usage_reservations.py::test_reserved_completion_tokens_admit_reasoning_beyond_max_tokens",
+        "tests/runtime/test_llm_usage_reservations.py::test_usage_above_reserved_completion_tokens_still_stops_the_process",
+        "tests/runtime/test_llm_usage_reservations.py::test_default_profile_reserves_exactly_max_tokens",
         "tests/runtime/test_llm_reasoning_usage.py::test_reasoning_usage_is_persisted_as_output_subset_without_extra_charge[0-True-responses]",
         "tests/runtime/test_llm_reasoning_usage.py::test_reasoning_usage_is_persisted_as_output_subset_without_extra_charge[2-True-responses]",
         "tests/runtime/test_llm_reasoning_usage.py::test_reasoning_usage_is_persisted_as_output_subset_without_extra_charge[2-False-chat]",
@@ -6028,6 +6031,94 @@
         "tests/runtime/test_reopen_activity_digest.py::test_prompt_after_reopen_names_earlier_reads_writes_and_commands",
         "tests/runtime/test_reopen_activity_digest.py::test_filesystem_digest_ignores_unknown_mutations_and_noop_deletions",
         "tests/runtime/test_reopen_activity_digest.py::test_prompt_without_lost_results_has_no_digest"
+      ],
+      "benchmark_attack_classes": []
+    },
+    {
+      "id": "cod-agent-product-files-never-follow-links",
+      "title": "COD-Agent writes its own project files (.cod-agent folder, .gitignore, usage log, state, reports, scratch) only as real files and folders: links a cloned repository ships there are refused, never written through, and the workbench does not start until they are removed.",
+      "lane": "security",
+      "node_ids": [
+        "tests/security/test_cod_agent_product_files.py::test_only_reparse_points_that_name_another_path_count_as_links",
+        "tests/security/test_cod_agent_product_files.py::test_linked_usage_log_and_gitignore_are_never_written_through",
+        "tests/security/test_cod_agent_product_files.py::test_linked_product_scratch_and_report_folders_are_refused",
+        "tests/security/test_cod_agent_product_files.py::test_a_linked_state_file_is_replaced_not_followed",
+        "tests/security/test_cod_agent_product_files.py::test_launcher_refuses_a_project_with_linked_product_entries"
+      ],
+      "benchmark_attack_classes": []
+    },
+    {
+      "id": "cod-agent-course-shell-is-exact-host-issued",
+      "title": "COD-Agent course tools run simulators and probes only through exact Host-issued shell rules: pinned argv shapes, working folders and timeouts, outputs confined to .cod-agent/work, model-written HDL screened for code execution and computed file-name parameters under any spelling of .cod-agent, a child HOME outside the model-writable scratch, and denials never escalate to an approval.",
+      "lane": "security",
+      "node_ids": [
+        "tests/security/test_cod_agent_shell_confinement.py::test_pinned_course_commands_are_allowed_by_their_host_rules",
+        "tests/security/test_cod_agent_shell_confinement.py::test_course_commands_run_without_approval_and_are_audited",
+        "tests/security/test_cod_agent_shell_confinement.py::test_output_paths_outside_scratch_are_denied_not_escalated",
+        "tests/security/test_cod_agent_shell_confinement.py::test_other_executables_are_denied",
+        "tests/security/test_cod_agent_shell_confinement.py::test_protected_command_names_in_arguments_are_denied",
+        "tests/security/test_cod_agent_shell_confinement.py::test_writes_outside_the_scratch_folder_are_denied",
+        "tests/security/test_cod_agent_shell_confinement.py::test_simulators_only_run_in_the_run_folder",
+        "tests/security/test_cod_agent_shell_confinement.py::test_built_binary_runs_only_with_plusargs_in_the_run_folder",
+        "tests/security/test_cod_agent_shell_confinement.py::test_tools_refuse_model_code_execution_before_running",
+        "tests/security/test_cod_agent_shell_confinement.py::test_student_code_execution_is_refused_for_simulation",
+        "tests/security/test_cod_agent_shell_confinement.py::test_tools_without_shell_grants_fail_closed",
+        "tests/security/test_cod_agent_shell_confinement.py::test_approval_is_never_requested_for_denied_commands",
+        "tests/security/test_cod_agent_shell_confinement.py::test_course_tool_home_is_outside_the_model_writable_scratch",
+        "tests/security/test_cod_agent_shell_confinement.py::test_alias_spellings_cannot_relabel_model_files_as_student_files",
+        "tests/security/test_cod_agent_shell_confinement.py::test_model_testbench_cannot_compute_a_path_for_a_student_file_parameter",
+        "tests/security/test_cod_agent_shell_confinement.py::test_hdl_files_in_a_bare_product_include_folder_are_screened_as_model_files"
+      ],
+      "benchmark_attack_classes": []
+    },
+    {
+      "id": "shell-child-environment-is-host-confined",
+      "title": "Shell children get a Host-defined environment: passthrough copies only listed variables and cannot override Host-controlled ones, Python user site packages are never loaded, and a configured child HOME must be a real directory inside the workspace.",
+      "lane": "security",
+      "node_ids": [
+        "tests/security/test_shell_child_environment.py::test_default_child_environment_is_utf8_and_homed_in_workspace",
+        "tests/security/test_shell_child_environment.py::test_env_passthrough_copies_only_listed_host_variables",
+        "tests/security/test_shell_child_environment.py::test_passthrough_cannot_override_host_controlled_variables",
+        "tests/security/test_shell_child_environment.py::test_child_home_is_created_inside_the_workspace",
+        "tests/security/test_shell_child_environment.py::test_child_home_through_a_link_is_refused",
+        "tests/security/test_shell_child_environment.py::test_child_home_that_is_a_file_is_refused",
+        "tests/security/test_shell_child_environment.py::test_child_home_outside_the_workspace_grammar_is_refused[../escape]",
+        "tests/security/test_shell_child_environment.py::test_child_home_outside_the_workspace_grammar_is_refused[/absolute/home]",
+        "tests/security/test_shell_child_environment.py::test_child_home_outside_the_workspace_grammar_is_refused[a/../../b]",
+        "tests/security/test_shell_child_environment.py::test_substrate_shell_config_binding_rejects_conflicts",
+        "tests/security/test_shell_child_environment.py::test_real_child_environment_uses_the_configured_policy",
+        "tests/security/test_shell_child_environment.py::test_children_never_load_python_user_site",
+        "tests/security/test_shell_child_environment.py::test_python_user_site_switch_is_host_controlled"
+      ],
+      "benchmark_attack_classes": []
+    },
+    {
+      "id": "approval-preview-path-display-is-lexically-confined",
+      "title": "Approval previews show only path arguments that lexically stay inside the workspace; traversal, outside, home, URL, credential-bearing and non-ASCII arguments stay redacted, and display changes never alter the bound argv digest.",
+      "lane": "unit",
+      "node_ids": [
+        "tests/unit/test_tui_approval_preview.py::test_workspace_relative_paths_are_shown_when_the_command_runs_in_the_workspace",
+        "tests/unit/test_tui_approval_preview.py::test_other_arguments_stay_redacted[../secret/notes.txt]",
+        "tests/unit/test_tui_approval_preview.py::test_other_arguments_stay_redacted[src/../../etc/passwd]",
+        "tests/unit/test_tui_approval_preview.py::test_other_arguments_stay_redacted[/etc/passwd]",
+        "tests/unit/test_tui_approval_preview.py::test_other_arguments_stay_redacted[~/notes.txt]",
+        "tests/unit/test_tui_approval_preview.py::test_other_arguments_stay_redacted[https://user:pw@example.org/repo.git]",
+        "tests/unit/test_tui_approval_preview.py::test_other_arguments_stay_redacted[token=abcdefgh]",
+        "tests/unit/test_tui_approval_preview.py::test_credentials_in_options_hide_the_whole_argument",
+        "tests/unit/test_tui_approval_preview.py::test_relative_paths_are_hidden_when_the_folder_may_be_outside_the_workspace[../other-/work/lab]",
+        "tests/unit/test_tui_approval_preview.py::test_display_changes_leave_the_argv_digest_and_bounds_intact"
+      ],
+      "benchmark_attack_classes": []
+    },
+    {
+      "id": "display-decoded-sources-stay-read-only",
+      "title": "GBK/GB18030 sources may be displayed with a decoded_as marker and a raw-byte digest, but edits still require UTF-8 and binary or undecodable files stay refused.",
+      "lane": "security",
+      "node_ids": [
+        "tests/security/test_coding_workspace_display_encoding.py::test_gbk_source_is_refused_without_the_display_fallback",
+        "tests/security/test_coding_workspace_display_encoding.py::test_editing_a_gbk_source_is_still_refused",
+        "tests/security/test_coding_workspace_display_encoding.py::test_display_fallback_does_not_admit_binary_or_undecodable_files",
+        "tests/security/test_coding_workspace_display_encoding.py::test_read_file_lines_tool_shows_gbk_source_and_edit_stays_refused"
       ],
       "benchmark_attack_classes": []
     }

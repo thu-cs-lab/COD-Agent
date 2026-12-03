@@ -16,16 +16,17 @@ from textual.timer import Timer
 from textual.widgets import Button, Collapsible, Static
 
 from .presentation import terminal_text
-from .ui_labels import SPINNER, state_label, status_family, status_glyph, tool_label
+from .ui_labels import SPINNER, receipt_text, state_label, status_family, status_glyph, tool_label, tool_target
 from .ui_markdown import assistant_markdown
 from .ui_review import colored_patch
 
 
 _CATEGORY = {
-    **dict.fromkeys(("run_shell_command", "exec_process"), "command"),
+    **dict.fromkeys(("run_shell_command", "exec_process", "hdl_lint", "hdl_simulate", "env_check"), "command"),
     **dict.fromkeys(("edit_text_file", "write_text_file", "delete_file", "delete_directory", "write_directory"), "edit"),
-    **dict.fromkeys(("read_text_file", "read_file_lines", "read_directory"), "read"),
-    **dict.fromkeys(("grep_files", "glob_files"), "search"),
+    **dict.fromkeys(("read_text_file", "read_file_lines", "read_directory", "course_docs_read", "lab_guide",
+                     "explain_log", "vcd_inspect"), "read"),
+    **dict.fromkeys(("grep_files", "glob_files", "course_docs_search"), "search"),
 }
 _ICONS = {"command": "$", "edit": "←", "read": "→", "search": "✱", "model": "◇", "tool": "•"}
 _COUNTS = {
@@ -100,8 +101,16 @@ def activity_title(steps: list[dict[str, Any]], chinese: bool, frame: int = 0) -
     return title
 
 
+def step_target(step: dict[str, Any]) -> str:
+    """What a step touched, from the Host's summary or the tool's arguments."""
+    target = step.get("target")
+    if isinstance(target, str):
+        return terminal_text(" ".join(target.split()), multiline=False)
+    return tool_target(step.get("title") or "", step.get("arguments"))
+
+
 def step_line(step: dict[str, Any], chinese: bool, frame: int = 0) -> Text:
-    """One expanded step: icon, friendly name and a state only when it is not plain success."""
+    """One expanded step: icon, friendly name, its target and a state only when it is not plain success."""
     state = step.get("text") or ""
     family = status_family(state)
     line = Text("  ")
@@ -112,6 +121,8 @@ def step_line(step: dict[str, Any], chinese: bool, frame: int = 0) -> Text:
     else:
         line.append(_ICONS[step_category(step)], style="dim")
     line.append(" " + tool_label(step.get("title") or "Tool", chinese))
+    if target := step_target(step):
+        line.append("  " + target, style="dim")
     if family != "done":
         line.append("  ·  " + state_label(state, chinese), style="dim")
     return line
@@ -123,7 +134,7 @@ def detail_text(status: str, body: str, chinese: bool) -> Text:
     if status:
         text.append("    " + state_label(status, chinese), style="dim")
     if body:
-        for line in colored_patch(body).split("\n", allow_blank=True):
+        for line in colored_patch(receipt_text(body, chinese)).split("\n", allow_blank=True):
             text.append("\n    ")
             text.append_text(line)
     text.rstrip()
@@ -257,21 +268,26 @@ class UserMessage(Vertical):
     UserMessage { height: auto; margin: 1 0 0 0; padding: 0 1; border-left: heavy $accent; background: $surface; }
     UserMessage > Horizontal { height: auto; }
     UserMessage .user-text { width: 1fr; }
+    UserMessage .follow-up { height: auto; color: $text-muted; }
     UserMessage TurnDiff.turn-diff { width: auto; min-width: 0; margin: 0 0 0 1; background: $surface;
         color: $text-muted; text-style: none; }
     UserMessage TurnDiff.turn-diff:hover, UserMessage TurnDiff.turn-diff:focus { color: $text; background: $panel; }
     """
 
-    def __init__(self, text: str, turn_diff: TurnDiff | None) -> None:
+    def __init__(self, text: str, turn_diff: TurnDiff | None, note: str = "") -> None:
         super().__init__(classes="entry user")
         self.text = text
         self.turn_diff = turn_diff
+        self.note = note
 
     def compose(self) -> ComposeResult:
         with Horizontal():
             yield Static(terminal_text(self.text), classes="user-text", markup=False)
             if self.turn_diff is not None:
                 yield self.turn_diff
+        if self.note:
+            # A message sent while a turn ran joins that turn instead of starting one.
+            yield Static(self.note, classes="follow-up", markup=False)
 
 
 class AgentMessage(Vertical):
@@ -348,11 +364,9 @@ class CommandBlock(Vertical):
     def collapsed(self) -> bool:
         return not self.expanded
 
-    def render_block(self) -> None:
+    def _head_text(self, command: str) -> Text:
+        """`$ argv` with its state glyph, plus the exit code or state when it is not plain success."""
         status = self.item.get("title") or ""
-        lines = terminal_text(self.item.get("text") or "").split("\n")
-        command = lines[0] if lines and lines[0].startswith("$ ") else ""
-        output = lines[1:] if command else []
         exit_code = self.item.get("exit_code")
         missing_code = exit_code is None and status == "completed"
         state = "result_unavailable" if missing_code else status
@@ -360,14 +374,20 @@ class CommandBlock(Vertical):
             state = "succeeded" if exit_code == 0 else "failed"
         head = Text()
         head.append_text(glyph_text(state))
-        head.append(" " + (command or (("命令" if self.chinese else "Command"))))
+        head.append(" " + (command or ("命令" if self.chinese else "Command")))
         if exit_code not in (None, 0):
-            head.append(f"  ·  exit {exit_code}", style="red")
+            head.append(f"  ·  {'退出码' if self.chinese else 'exit'} {exit_code}", style="red")
         elif missing_code:
             head.append("  ·  " + ("退出码不可用" if self.chinese else "Exit code unavailable"), style="dim")
         elif not command or status_family(status) != "done":
             head.append("  ·  " + state_label(status, self.chinese), style="dim")
-        self.head.update(head)
+        return head
+
+    def render_block(self) -> None:
+        lines = terminal_text(self.item.get("text") or "").split("\n")
+        command = lines[0] if lines and lines[0].startswith("$ ") else ""
+        output = lines[1:] if command else []
+        self.head.update(self._head_text(command))
         hidden = len(output) - _COMMAND_TAIL
         if not self.expanded and hidden > 2:
             note = f"（前 {hidden} 行已折叠 · Enter 展开）" if self.chinese else f"({hidden} earlier lines · enter to expand)"

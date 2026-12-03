@@ -47,6 +47,17 @@ CODING_COMPLETION_CONTRACT = (
 )
 
 
+DIAGNOSE_POSTURE = "diagnose"
+"""Image metadata ``interactive_posture`` value for read-only troubleshooting tutors."""
+
+
+def interactive_posture(image: Any) -> str | None:
+    """Return the attached-conversation posture an image declares, if any."""
+    metadata = getattr(image, "metadata", None)
+    value = metadata.get("interactive_posture") if isinstance(metadata, dict) else None
+    return value if isinstance(value, str) else None
+
+
 @dataclass(frozen=True)
 class CodingConversation:
     pid: str
@@ -54,10 +65,51 @@ class CodingConversation:
     channel: str
     boundary: AbstractContextManager
     workspace_tools: bool
+    host_context: Callable[[], str | None] | None = None
 
-    def instruction(self) -> str:
+    def instruction(self, posture: str | None = None) -> str:
         receive = json.dumps({"sender": f"human:{self.human}", "channel": self.channel,
                               "block": True, "include_acked": False, "ack": True})
+        if posture == DIAGNOSE_POSTURE:
+            text = self._diagnose_instruction(receive)
+        else:
+            text = self._coding_instruction(receive)
+        return text + self._host_context_text()
+
+    def _host_context_text(self) -> str:
+        if self.host_context is None:
+            return ""
+        try:
+            context = self.host_context()
+        except Exception:  # Host context is advisory; never block a model call on it.
+            return ""
+        if not context or not context.strip():
+            return ""
+        return ("\n\nHost context for this turn (written by the Host application, not by the user; "
+                "it is current state, not a new request):\n" + context.strip())
+
+    def _diagnose_instruction(self, receive: str) -> str:
+        return (
+            "Host interactive completion contract for this turn. Treat the initial goal as the first request and "
+            "each new human message as the current request. You are a troubleshooting tutor: the user's project "
+            "files are read-only evidence, and only paths under .cod-agent/work/ may be written (diagnostic "
+            "harnesses, notes, simulation outputs). Reproduce or inspect with the visible course tools, narrow the "
+            "problem to the first point where observed behavior diverges from the expected behavior, and explain "
+            "the cause with evidence (file:line, log line, waveform time, course document link). Do not write, "
+            "rewrite or paste replacement code for the user's lab deliverables; say what to check and why, and "
+            "let the user make the fix. Keep tool use proportional to the question: a focused question needs a "
+            "few targeted reads, not a survey of the repository, and an answer you already gave does not need "
+            "to be re-derived. When finished, use human_output with its default output channel to give the "
+            "diagnosis in the user's language, separating confirmed facts from hypotheses, and suggest the next "
+            "check. Send that answer once: after human_output has delivered it, the next action is "
+            "receive_process_messages, not a revised or repeated answer. Call receive_process_messages with "
+            "exactly " + receive + ". "
+            "Work on returned messages. Let an empty mailbox block. For clarification use ask_human "
+            f"with human={json.dumps(self.human)}. Only when the user explicitly ends the session perform the "
+            "cumulative completion review and call process_exit."
+        )
+
+    def _coding_instruction(self, receive: str) -> str:
         workspace = (
             "For a focused change, use the coding workspace tools to find matching files, read just the "
             "lines around a match, and edit the observed version. "
@@ -168,9 +220,10 @@ def workspace_coding_process(process: AgentProcess, coding_image: str) -> bool:
 
 @contextmanager
 def interactive_coding(process: AgentProcess, coding_image: str, human: str, channel: str,
-                       boundary: AbstractContextManager | None = None) -> Iterator[None]:
+                       boundary: AbstractContextManager | None = None, *,
+                       host_context: Callable[[], str | None] | None = None) -> Iterator[None]:
     selected = CodingConversation(process.pid, human, channel, boundary or nullcontext(),
-                                  workspace_coding_process(process, coding_image))
+                                  workspace_coding_process(process, coding_image), host_context)
     token = _current.set(selected if coding_root(process, coding_image) else None)
     try:
         yield

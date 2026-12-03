@@ -80,7 +80,7 @@ def test_composer_and_filtered_pickers_support_cjk_newlines_and_paste() -> None:
             await pilot.press("ctrl+p", "m", "o", "d", "enter")
             await pilot.pause()
             assert isinstance(app.screen, Picker)
-            assert app.screen.matches[0].label.endswith("TEST_KEY")
+            assert [choice.label.endswith("TEST_KEY") for choice in app.screen.matches] == [False, True]
 
     asyncio.run(scenario())
 
@@ -464,6 +464,7 @@ def test_detail_read_refused_during_expand_or_refresh_keeps_workbench_usable() -
 def test_home_inline_commands_and_literal_paste(size, language, query) -> None:
     async def scenario():
         bench = WorkbenchFixture()
+        bench.state["model"] = "keyed"
         app = WorkbenchApp(bench, language=language)
         async with app.run_test(size=size) as pilot:
             await pilot.pause()

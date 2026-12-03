@@ -39,6 +39,7 @@ def canonicalize_llm_usage(
         if key not in raw_usage or raw_usage[key] is None:
             continue
         _store_counter(usage, invalid_fields, key, raw_usage[key])
+    _store_deepseek_prompt_tokens(usage, invalid_fields, raw_usage)
 
     detail_maps = _usage_detail_maps(raw_usage, api=api)
     _store_detail_counter(
@@ -48,7 +49,13 @@ def canonicalize_llm_usage(
         detail_maps=detail_maps,
         formal_key="cached_tokens",
         raw_usage=raw_usage,
-        aliases=("cache_read_tokens", "cached_tokens", "cache_read_input_tokens"),
+        # DeepSeek reports cache hits as top-level prompt_cache_hit_tokens.
+        aliases=(
+            "cache_read_tokens",
+            "cached_tokens",
+            "cache_read_input_tokens",
+            "prompt_cache_hit_tokens",
+        ),
     )
     _store_detail_counter(
         usage,
@@ -199,6 +206,34 @@ def _store_detail_counter(
         if value is not None:
             _store_counter(usage, invalid_fields, normalized_key, value)
         return
+
+
+def _store_deepseek_prompt_tokens(
+    usage: dict[str, int],
+    invalid_fields: set[str],
+    raw_usage: Mapping[str, Any],
+) -> None:
+    """Derive prompt_tokens from DeepSeek's hit/miss split when it is absent.
+
+    DeepSeek splits every prompt into prompt_cache_hit_tokens and
+    prompt_cache_miss_tokens. Misses are ordinary uncached input, not cache
+    writes, so they never become cache_write_tokens.
+    """
+
+    if "prompt_tokens" in usage or "prompt_tokens" in invalid_fields:
+        return
+    if raw_usage.get("prompt_tokens") is not None:
+        return
+    hit = raw_usage.get("prompt_cache_hit_tokens")
+    miss = raw_usage.get("prompt_cache_miss_tokens")
+    if hit is None or miss is None:
+        return
+    if any(
+        isinstance(value, bool) or not isinstance(value, int) or value < 0
+        for value in (hit, miss)
+    ):
+        return
+    _store_counter(usage, invalid_fields, "prompt_tokens", hit + miss)
 
 
 def _store_counter(

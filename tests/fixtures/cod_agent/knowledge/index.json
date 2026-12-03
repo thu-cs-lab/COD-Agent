@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "cards": [
+    {"id": "lab4", "related": ["wb-no-ack"]},
+    {"id": "uart-status-sel"},
+    {"id": "path-non-ascii", "verified": true},
+    {"id": "not-a-card"}
+  ],
+  "labs": {
+    "lab4": {"guide": "lab4", "symptoms": ["uart-status-sel"]}
+  }
+}

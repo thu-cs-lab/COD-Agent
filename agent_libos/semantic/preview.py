@@ -6,6 +6,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
+from pathlib import PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from agent_libos.models import AuthorityRisk
@@ -35,7 +36,9 @@ _SAFE_EXECUTABLES = frozenset(
         "cat",
         "echo",
         "git",
+        "gtkwave",
         "head",
+        "iverilog",
         "ls",
         "make",
         "node",
@@ -44,14 +47,26 @@ _SAFE_EXECUTABLES = frozenset(
         "python",
         "python3",
         "pytest",
+        "qemu-system-riscv32",
         "rg",
+        "riscv64-elf-gcc",
+        "riscv64-elf-objdump",
+        "riscv64-unknown-elf-gcc",
+        "riscv64-unknown-elf-objdump",
         "sed",
         "sh",
         "tail",
         "uv",
+        "verilator",
+        "vvp",
+        "yosys",
         "zsh",
     }
 )
+# One workspace-relative path segment: no traversal, separators, spaces or shell syntax.
+_SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_.+-]{0,127}$")
+_FILE_SUFFIX_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _SAFE_SUBCOMMANDS_BY_EXECUTABLE = {
     "git": frozenset(
         {
@@ -358,10 +373,14 @@ def _shell_projection(
     argv_sha256 = derived_argv_sha256
     cwd = context.get("cwd", context.get("working_directory"))
     cwd = _required_text(cwd, "shell cwd", 4_096)
-    safe_cwd = _safe_cwd(cwd, workspace_root=context.get("workspace_root"))
-    executable = raw_argv[0].replace("\\", "/").rsplit("/", 1)[-1]
+    workspace_root = context.get("workspace_root")
+    safe_cwd = _safe_cwd(cwd, workspace_root=workspace_root)
+    executable = _executable_name(raw_argv[0])
+    # Relative path arguments are shown only when the command runs inside the workspace.
+    in_workspace = _cwd_in_workspace(cwd, workspace_root)
+    root = workspace_root if type(workspace_root) is str and workspace_root else None
     display_argv = tuple(
-        _safe_argv_item(item, index=index, executable=executable)
+        _safe_argv_item(item, index=index, executable=executable, relative_paths=in_workspace, workspace_root=root)
         for index, item in enumerate(raw_argv[:16])
     )
     return SemanticApprovalArgumentProjectionV1(
@@ -483,17 +502,30 @@ def _mcp_projection(
     )
 
 
-def _safe_argv_item(value: str, *, index: int, executable: str) -> str:
+def _executable_name(value: str) -> str:
+    """The basename of argv[0], without a Windows executable suffix."""
+    basename = value.replace("\\", "/").rsplit("/", 1)[-1]
+    return basename[:-4] if basename.lower().endswith(".exe") else basename
+
+
+def _safe_argv_item(
+    value: str,
+    *,
+    index: int,
+    executable: str,
+    relative_paths: bool = False,
+    workspace_root: str | None = None,
+) -> str:
     if _has_unsafe_unicode(value):
         return "<redacted>"
     if index == 0:
-        basename = value.replace("\\", "/").rsplit("/", 1)[-1]
+        basename = _executable_name(value)
         return (
             basename
             if basename in _SAFE_EXECUTABLES and not _contains_sensitive_data(basename)
             else "<redacted>"
         )
-    if _contains_sensitive_data(value):
+    if _contains_credential_data(value):
         return "<redacted>"
     if index == 1 and value in _SAFE_SUBCOMMANDS_BY_EXECUTABLE.get(
         executable,
@@ -503,10 +535,109 @@ def _safe_argv_item(value: str, *, index: int, executable: str) -> str:
     option = _SAFE_OPTION_RE.fullmatch(value)
     if option is not None:
         selected = option.group("option")
-        return selected if "=" not in value else f"{selected}=<redacted>"
+        if "=" not in value:
+            return selected
+        path = _workspace_path(
+            value.split("=", 1)[1],
+            relative_paths=relative_paths,
+            workspace_root=workspace_root,
+        )
+        return f"{selected}={path or '<redacted>'}"
     if _NUMBER_RE.fullmatch(value) is not None:
         return "<number>"
-    return "<redacted>"
+    # Local DLP treats every path-like token as sensitive. Only paths that
+    # lexically stay inside the workspace are shown, relative to it.
+    return _workspace_path(
+        value,
+        relative_paths=relative_paths,
+        workspace_root=workspace_root,
+    ) or "<redacted>"
+
+
+def _workspace_path(
+    value: str,
+    *,
+    relative_paths: bool,
+    workspace_root: str | None,
+) -> str | None:
+    """Display a path argument that lexically stays inside the workspace.
+
+    Relative paths must look like files or directories (a separator or a file
+    suffix) and resolve inside the workspace; absolute paths under the
+    workspace root are shown relative to it. Anything else stays redacted.
+    """
+    if not value or _contains_credential_data(value):
+        return None
+    if workspace_root is not None and _is_absolute_path(value):
+        relative = _relative_to_root(value, workspace_root)
+        if relative is None:
+            return None
+        return "<workspace>" if relative == "" else f"<workspace>/{relative}"
+    if not relative_paths or value.startswith(("/", "\\")):
+        return None
+    windows = workspace_root is not None and _path_class(workspace_root) is PureWindowsPath
+    if "\\" in value and not windows:
+        return None
+    normalized = value.replace("\\", "/") if windows else value
+    candidate = normalized.removeprefix("./").removesuffix("/")
+    if not all(
+        part.strip(".") and _SAFE_PATH_SEGMENT_RE.fullmatch(part) is not None
+        for part in candidate.split("/")
+    ):
+        return None
+    # A bare word could be anything; a path has a separator or a file suffix.
+    if "/" not in normalized and _FILE_SUFFIX_RE.search(candidate) is None:
+        return None
+    return value
+
+
+def _is_absolute_path(value: str) -> bool:
+    return value.startswith(("/", "\\")) or _WINDOWS_DRIVE_RE.match(value) is not None
+
+
+def _path_class(value: str) -> type[PurePath]:
+    return PureWindowsPath if _WINDOWS_DRIVE_RE.match(value) or "\\" in value else PurePosixPath
+
+
+def _relative_parts(value: str, root: str) -> tuple[str, ...] | None:
+    """The lexical, traversal-free parts of ``value`` below ``root``, if any."""
+    flavor = _path_class(root)
+    if _path_class(value) is not flavor:
+        return None
+    try:
+        relative = flavor(value).relative_to(flavor(root))
+    except ValueError:
+        return None
+    if any(part in {".", ".."} for part in relative.parts):
+        return None
+    return relative.parts
+
+
+def _relative_to_root(value: str, root: str) -> str | None:
+    """A displayable relative path of ``value`` under ``root``."""
+    parts = _relative_parts(value, root)
+    if parts is None or any(
+        not part.strip(".") or _SAFE_PATH_SEGMENT_RE.fullmatch(part) is None for part in parts
+    ):
+        return None
+    return "/".join(parts)
+
+
+def _cwd_in_workspace(cwd: str, workspace_root: Any) -> bool:
+    """Whether a command's working directory lexically stays inside the workspace."""
+    if cwd == ".":
+        return True
+    if _is_absolute_path(cwd):
+        return (
+            type(workspace_root) is str
+            and bool(workspace_root)
+            and _relative_parts(cwd, workspace_root) is not None
+        )
+    parts = cwd.replace("\\", "/").removesuffix("/").split("/")
+    return all(
+        part not in {"", ".."} and ":" not in part and not part.startswith("~")
+        for part in parts
+    )
 
 
 def _argument_kind(action_id: str) -> SemanticApprovalArgumentKind:

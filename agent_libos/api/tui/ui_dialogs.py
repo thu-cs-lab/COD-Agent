@@ -99,6 +99,7 @@ class Picker(ModalScreen[str | None]):
         keys: str = "",
         empty: str = "No results found",
         large: bool = False,
+        chinese: bool = False,
     ) -> None:
         super().__init__(classes="-large" if large else "")
         self.heading = title
@@ -109,6 +110,7 @@ class Picker(ModalScreen[str | None]):
         self.on_highlight = on_highlight
         self.keys = keys
         self.empty = empty
+        self.chinese = chinese
         self.matches: list[Choice] = []
         self.rows: list[Choice | None] = []
 
@@ -137,7 +139,7 @@ class Picker(ModalScreen[str | None]):
         except Exception as exc:
             if self.is_attached:
                 detail = self.query_one("#picker-detail", Static)
-                detail.update(problem_text(exc))
+                detail.update(problem_text(exc, self.chinese))
                 detail.display = True
             return
         if self.is_attached:
@@ -236,6 +238,47 @@ class HelpScreen(ModalScreen[None]):
             yield Static(self.heading, id="help-title", markup=False)
             yield Static(body, id="help-body")
             yield Static(self.footer, id="help-keys", markup=False)
+
+
+class TextScreen(ModalScreen[None]):
+    """A scrollable plain-text page, for example a lab guide or an environment report."""
+
+    AUTO_FOCUS = "VerticalScroll"
+    BINDINGS = [("escape", "dismiss(None)", "Close"), ("enter", "dismiss(None)", "Close"), ("q", "dismiss(None)", "Close")]
+    # Rows around the scrolling body: border, padding, the title and the key line with their margins.
+    CHROME_ROWS = 8
+    DEFAULT_CSS = """
+    TextScreen { align: center middle; background: $background 60%; }
+    TextScreen > Vertical { width: 100; max-width: 96%; height: auto;
+        border: round $panel; background: $surface; padding: 1 2; }
+    TextScreen #text-title { text-style: bold; height: auto; margin-bottom: 1; }
+    TextScreen VerticalScroll { height: auto; scrollbar-size-vertical: 1; }
+    TextScreen #text-body { height: auto; }
+    TextScreen #text-keys { height: auto; color: $text-muted; margin-top: 1; }
+    """
+
+    def __init__(self, title: str, text: str, footer: str) -> None:
+        super().__init__()
+        self.heading = title
+        self.body_text = text
+        self.footer = footer
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(terminal_text(self.heading, multiline=False), id="text-title", markup=False)
+            with VerticalScroll():
+                yield Static(Text(terminal_text(self.body_text)), id="text-body", markup=False)
+            yield Static(self.footer, id="text-keys", markup=False)
+
+    def on_mount(self) -> None:
+        self.fit_height(self.app.size.height)
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.fit_height(event.size.height)
+
+    def fit_height(self, height: int) -> None:
+        # Cap the body in cells so the title and the key line stay on screen.
+        self.query_one(VerticalScroll).styles.max_height = max(3, height * 92 // 100 - self.CHROME_ROWS)
 
 
 class LeaderScreen(ModalScreen[str | None]):

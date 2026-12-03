@@ -242,7 +242,7 @@ def test_direct_command_can_be_reviewed_once_and_replayed_after_restart(tmp_path
 
 
 @pytest.mark.timeout(_TURN_TIMEOUT_S)
-def test_keyboard_coding_workflow_reopens_the_reviewed_file(tmp_path: Path) -> None:
+def test_keyboard_coding_workflow_reopens_the_reviewed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from textual import events
     from textual.widgets import Static
     from agent_libos.api.tui.app import Approval, TurnDiff, WorkbenchApp
@@ -292,6 +292,9 @@ def test_keyboard_coding_workflow_reopens_the_reviewed_file(tmp_path: Path) -> N
 
     with _workbench(project, state) as (bench, runtime):
         bench.set_trust(True)
+        for profile in bench.config.llm.profiles.values():
+            # The scripted client answers. The composer only checks that a credential is configured.
+            monkeypatch.setenv(profile.api_key_env, "scripted-client-placeholder")
         frozen = asyncio.run(edit(bench, runtime))
     (project / "result.txt").write_text("later version\n", encoding="utf-8")
 
@@ -307,3 +310,22 @@ def test_keyboard_coding_workflow_reopens_the_reviewed_file(tmp_path: Path) -> N
 
     with _workbench(project, state) as (bench, _):
         asyncio.run(reopen(bench))
+
+
+def test_host_injected_client_needs_no_api_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    with _workbench(project, state) as (bench, runtime):
+        profile_id = runtime.config.llm.default_profile_id
+        key_env = runtime.config.llm.profiles[profile_id].api_key_env
+        monkeypatch.delenv(key_env, raising=False)
+
+        def missing() -> str | None:
+            return next(m["missing_env"] for m in bench.snapshot()["models"] if m["id"] == profile_id)
+
+        assert missing() == key_env
+        # A Host-injected client serves the profile without any credential lookup.
+        runtime.llm.client = object()
+        assert missing() is None

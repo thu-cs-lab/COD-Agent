@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
+import re
+from typing import TYPE_CHECKING
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import events, on, work
 from textual.app import ComposeResult
@@ -21,6 +24,9 @@ from .ui_dialogs import Choice, choice_prompt
 from .ui_labels import problem_text
 from .workspace import FileChoices, accepts_mention_after, mention_for_path
 
+if TYPE_CHECKING:
+    from .product import ProductCommand
+
 
 @dataclass(frozen=True)
 class CommandSpec:
@@ -29,9 +35,12 @@ class CommandSpec:
     group: str
     keys: str = ""
     suggested: bool = False
+    takes_argument: bool = False
 
 
-COMMAND_GROUPS = {"Suggested": "建议", "Session": "会话", "Agent": "智能体", "View": "视图", "System": "系统"}
+# Group ids map to their Chinese names; the product group is named after the product.
+COMMAND_GROUPS = {"Suggested": "建议", "Product": "", "Session": "会话", "Agent": "智能体", "View": "视图",
+                  "System": "系统"}
 COMMANDS = {
     "/new": CommandSpec("New session", "新建会话", "Session", "ctrl+x n", True),
     "/sessions": CommandSpec("Switch session", "切换会话", "Session", "ctrl+o", True),
@@ -39,24 +48,66 @@ COMMANDS = {
     "/models": CommandSpec("Choose model", "选择模型", "Agent", "ctrl+x m", True),
     "/stop": CommandSpec("Stop current turn", "停止本轮", "Agent", "esc esc"),
     "/retry": CommandSpec("Retry interrupted model request", "重试中断的模型请求", "Agent", "ctrl+x r"),
-    "/restart": CommandSpec("Restart with a new task", "用新任务重启进程", "Agent"),
+    "/restart": CommandSpec("Restart with a new task", "用新任务重启进程", "Agent", takes_argument=True),
     "/permissions": CommandSpec("Project permissions", "项目权限", "System", "ctrl+x p", True),
     "/themes": CommandSpec("Change theme", "切换主题", "View", "ctrl+x t"),
     "/sidebar": CommandSpec("Toggle sidebar", "显示或隐藏侧栏", "View", "ctrl+x b"),
     "/help": CommandSpec("Keyboard shortcuts", "快捷键", "System", "ctrl+x h"),
     "/quit": CommandSpec("Quit", "退出", "System", "ctrl+q"),
 }
+_COMMAND_NAME = re.compile(r"/[A-Za-z0-9][A-Za-z0-9_.-]{0,31}")
 
 
-def palette_choices(translate: Callable[[str, str], str]) -> list[Choice]:
-    """Suggested commands first, then every command under its group, each with its key."""
+def command_registry(product_commands: Iterable[ProductCommand] = (),
+                     reserved_keys: Iterable[str] = ()) -> dict[str, CommandSpec]:
+    """Built-in commands plus a product's commands; built-in names and leader keys win."""
+    registry = dict(COMMANDS)
+    taken = set(reserved_keys)
+    for command in product_commands:
+        if not _COMMAND_NAME.fullmatch(command.name) or command.name in registry:
+            continue
+        leader = command.leader_key if command.leader_key and command.leader_key not in taken else None
+        if leader:
+            taken.add(leader)
+        registry[command.name] = CommandSpec(command.english, command.chinese, "Product",
+                                             f"ctrl+x {leader}" if leader else "", command.suggested,
+                                             command.takes_argument)
+    return registry
+
+
+def _padded(text: str, width: int) -> str:
+    return text + " " * max(0, width - cell_len(text))
+
+
+def palette_choices(translate: Callable[[str, str], str], commands: Mapping[str, CommandSpec] | None = None,
+                    product_name: str = "") -> list[Choice]:
+    """Suggested commands first, then every other command under its group, in aligned columns."""
+    commands = COMMANDS if commands is None else commands
+    names = {key: translate(spec.english, spec.chinese) for key, spec in commands.items()}
+    width = max((cell_len(name) for name in names.values()), default=0)
+
+    def group_label(group: str) -> str:
+        if group == "Product":
+            return product_name or translate("Product", "产品")
+        return translate(group, COMMAND_GROUPS.get(group, group))
+
     def choice(key: str, spec: CommandSpec, group: str) -> Choice:
-        return Choice(key, f"{translate(spec.english, spec.chinese)}   {key}", spec.keys,
-                      translate(group, COMMAND_GROUPS[group]))
-    suggested = [choice(k, spec, "Suggested") for k, spec in COMMANDS.items() if spec.suggested]
+        return Choice(key, f"{_padded(names[key], width)}   {key}", spec.keys, group_label(group))
+
     order = {group: index for index, group in enumerate(COMMAND_GROUPS)}
-    rest = sorted(COMMANDS.items(), key=lambda item: order[item[1].group])
+    suggested = [choice(k, spec, "Suggested") for k, spec in commands.items() if spec.suggested]
+    rest = sorted(((k, spec) for k, spec in commands.items() if not spec.suggested),
+                  key=lambda item: order.get(item[1].group, len(order)))
     return suggested + [choice(k, spec, spec.group) for k, spec in rest]
+
+
+def completion_choices(translate: Callable[[str, str], str],
+                       commands: Mapping[str, CommandSpec] | None = None) -> list[Choice]:
+    """Inline `/` completions: the command, then its description in an aligned column."""
+    commands = COMMANDS if commands is None else commands
+    width = max((cell_len(key) for key in commands), default=0)
+    return [Choice(key, f"{_padded(key, width)}   {translate(spec.english, spec.chinese)}", spec.keys)
+            for key, spec in commands.items()]
 
 
 @dataclass(frozen=True)
@@ -104,13 +155,15 @@ class PromptBox(Vertical):
     def __init__(
         self, translate: Callable[[str, str], str], history_limit: int,
         search: Callable[[str], Awaitable[FileChoices]], command: Callable[[str], None],
-        on_approval: Callable[[Exception], None],
+        on_approval: Callable[[Exception], None], commands: Mapping[str, CommandSpec] | None = None,
+        chinese: bool = False,
     ) -> None:
         super().__init__(id="prompt")
         self.t, self.search, self.command, self.on_approval = translate, search, command, on_approval
         self.history_limit = history_limit
-        self.commands = [Choice(key, f"{key}   {translate(spec.english, spec.chinese)}", spec.keys)
-                         for key, spec in COMMANDS.items()]
+        self.chinese = chinese
+        self.command_specs = dict(COMMANDS if commands is None else commands)
+        self.commands = completion_choices(translate, self.command_specs)
         self.session = ""
         self.trusted = False
         self.drafts: dict[str, EditorDraft] = {}
@@ -318,7 +371,7 @@ class PromptBox(Vertical):
                     self.dismiss_choices()
                     self.on_approval(exc)
                 else:
-                    self.show_choices([], problem_text(exc))
+                    self.show_choices([], problem_text(exc, self.chinese))
             return
         if current():
             note = self.t("Search incomplete. Type a more specific directory.",
@@ -350,13 +403,15 @@ class PromptBox(Vertical):
         try:
             replacement = mention_for_path(key) if trigger == "@" else key
         except WorkbenchInputError as exc:
-            self.app.notify(problem_text(exc), severity="error", markup=False)
+            self.app.notify(problem_text(exc, self.chinese), severity="error", markup=False)
             return
-        if key == "/restart":
+        spec = self.command_specs.get(key) if trigger == "/" else None
+        if spec is not None and spec.takes_argument:
+            # Commands that take an argument wait for it instead of running at once.
             replacement += " "
         self.editor.replace(replacement, start, self.editor.cursor_location, maintain_selection_offset=False)
         self.editor.focus()
-        if trigger == "/" and execute:
+        if trigger == "/" and execute and not (spec is not None and spec.takes_argument):
             self.command(key)
 
     @on(OptionList.OptionSelected, "#suggestions")

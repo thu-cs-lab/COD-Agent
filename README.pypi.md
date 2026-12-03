@@ -54,6 +54,18 @@ and its model budget carry over, and `/diff` keeps each turn's changes. If the b
 runs out, use `/restart <new task>` to continue the conversation with a fresh process. **Ctrl+O** opens your project's sessions and **Ctrl+P**
 opens the command palette. See the [terminal guide](https://github.com/yingqi-z20/Agent-libOS/blob/v1.6.0/docs/cli.md#terminal-workbench).
 
+## COD-Agent: Computer Organization lab troubleshooting tutor
+
+`cod-agent` (package `cod_agent/`) is a Host product built on the same terminal
+workbench for the Tsinghua Computer Organization labs. Its tutor image reads the
+student's project as evidence, writes only below `.cod-agent/work/`, runs a fixed
+set of simulation and lint commands, cites the course documentation, and does
+not write lab deliverables. Every question and answer is recorded in
+`.cod-agent/ai-usage.jsonl`, and `/report` exports it for the lab report. See
+the [student guide](https://github.com/yingqi-z20/Agent-libOS/blob/v1.6.0/docs/cod-agent/student-guide.md) (Chinese) and the
+[TA guide](https://github.com/yingqi-z20/Agent-libOS/blob/v1.6.0/docs/cod-agent/ta-guide.md) for the course-files
+installation bundle and the knowledge cards.
+
 ## 3 to 5 Minute Quick Start
 
 This deterministic path runs locally, does not call a real model, and requires

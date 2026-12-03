@@ -66,6 +66,9 @@ _USER_PROFILE_FIELDS = (
     "max_total_tokens_per_call",
     "context_window_tokens",
     "allow_custom_base_url",
+    "accept_stop_with_tool_calls",
+    "send_parallel_tool_calls",
+    "send_strict_tools",
 )
 _CORE_ONLY_PROFILE_FIELDS = (
     "max_input_tokens_per_call",
@@ -75,7 +78,16 @@ _CORE_ONLY_PROFILE_FIELDS = (
     "prompt_layout",
     "prompt_cache_mode",
     "prompt_cache_ttl",
+    "accept_stop_with_tool_calls",
+    "send_parallel_tool_calls",
+    "send_strict_tools",
 )
+# Provider compatibility switches; serialized only when they differ from these.
+_COMPATIBILITY_FIELD_DEFAULTS = {
+    "accept_stop_with_tool_calls": False,
+    "send_parallel_tool_calls": True,
+    "send_strict_tools": True,
+}
 
 
 def default_user_llm_profiles_path(
@@ -276,6 +288,9 @@ def _normalize_user_llm_profile_fields(raw: dict[str, Any]) -> None:
         "auto_wait_on_empty_tool_calls",
         "fallback_json_actions",
         "allow_custom_base_url",
+        "accept_stop_with_tool_calls",
+        "send_parallel_tool_calls",
+        "send_strict_tools",
     ):
         raw[key] = _optional_bool(raw.get(key), key)
 
@@ -359,6 +374,8 @@ def serialize_user_llm_profile(profile: LLMProfile) -> dict[str, Any]:
             continue
         if key == "kind" and value == "openai_compatible":
             continue
+        if key in _COMPATIBILITY_FIELD_DEFAULTS and value is _COMPATIBILITY_FIELD_DEFAULTS[key]:
+            continue
         if key == "prompt_cache_retention":
             value = _optional_prompt_cache_retention(value)
         if key == "prompt_cache_ttl":
@@ -417,6 +434,9 @@ def summarize_llm_profile(
         "max_total_tokens_per_call": profile.max_total_tokens_per_call,
         "context_window_tokens": profile.context_window_tokens,
         "allow_custom_base_url": profile.allow_custom_base_url,
+        "accept_stop_with_tool_calls": profile.accept_stop_with_tool_calls,
+        "send_parallel_tool_calls": profile.send_parallel_tool_calls,
+        "send_strict_tools": profile.send_strict_tools,
         "source": source,
         "editable": editable,
         "is_default": profile_id == default_profile_id,

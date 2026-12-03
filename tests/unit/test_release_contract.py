@@ -29,6 +29,7 @@ from scripts.check_release_artifacts import (
     BUILTIN_SKILL_ARCHIVE_PATHS,
     BUILTIN_SKILL_IDS,
     CHECKSUM_MANIFEST_NAME,
+    CORE_CONSOLE_SCRIPTS,
     CORE_REQUIREMENTS,
     EXPECTED_CONSOLE_SCRIPTS,
     EXPECTED_PROVIDES_EXTRA,
@@ -36,11 +37,13 @@ from scripts.check_release_artifacts import (
     MCP_SDIST_REQUIRED_FILES,
     MCP_WHEEL_REQUIRED_FILES,
     POSTGRES_EXTRA_REQUIREMENTS,
+    PRODUCT_CONSOLE_SCRIPTS,
     PTY_EXTRA_REQUIREMENTS,
     SDIST_EXCLUDE,
     SDIST_INCLUDE,
     SDIST_REQUIRED_FILES,
     WHEEL_REQUIRED_FILES,
+    WHEEL_TOP_LEVEL_PACKAGES,
     _BUILTIN_SKILL_MAX_FILE_BYTES,
     _BUILTIN_SKILL_MAX_INSTRUCTION_BYTES,
     _validate_builtin_skill_archive_payloads,
@@ -135,6 +138,8 @@ def _write_test_wheel(
     version: str = "1.0.0",
     wheel_metadata: bytes | None = None,
     project_metadata: bytes | None = None,
+    omit_files: frozenset[str] = frozenset(),
+    extra_payloads: dict[str, bytes] | None = None,
 ) -> Path:
     dist_info = f"agent_libos-{version}.dist-info"
     console_scripts = "\n".join(
@@ -145,8 +150,10 @@ def _write_test_wheel(
         ]
     ).encode()
     with zipfile.ZipFile(target, "w") as archive:
-        for relative in WHEEL_REQUIRED_FILES:
+        for relative in WHEEL_REQUIRED_FILES - omit_files:
             archive.writestr(relative, (ROOT / relative).read_bytes())
+        for relative, payload in (extra_payloads or {}).items():
+            archive.writestr(relative, payload)
         archive.writestr(
             f"{dist_info}/METADATA",
             project_metadata or _wheel_metadata(version),
@@ -1267,11 +1274,50 @@ def test_public_overview_records_corrected_security_and_release_boundaries() -> 
         assert required in normalized_support
 
 
-def test_python_wheel_scope_is_the_core_package() -> None:
+def test_python_wheel_scope_is_the_core_package_plus_the_course_product() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == ["agent_libos"]
+    packages = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"]
+    assert packages == ["agent_libos", "cod_agent"]
+    assert tuple(packages) == WHEEL_TOP_LEVEL_PACKAGES
+    assert {"cod_agent/__init__.py", "cod_agent/cli.py"} <= WHEEL_REQUIRED_FILES
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "The Python wheel contains the core `agent_libos` package" in readme
+
+
+def test_wheel_validation_accepts_the_course_product_package(tmp_path: Path) -> None:
+    wheel = _write_test_wheel(
+        tmp_path / "agent_libos-1.0.0-py3-none-any.whl",
+        extra_payloads={"cod_agent/knowledge/README.md": b"course notes\n"},
+    )
+
+    _validate_wheel(wheel, "1.0.0")
+
+
+@pytest.mark.parametrize(
+    ("omit_files", "extra_payloads", "error"),
+    (
+        (frozenset({"cod_agent/cli.py"}), None, "missing required files"),
+        (frozenset({"cod_agent/__init__.py"}), None, "missing required files"),
+        # Read through importlib.resources; without it the tutor has no troubleshooting cards.
+        (frozenset({"cod_agent/knowledge/index.json"}), None, "missing required files"),
+        (frozenset(), {"cod_agent_extra/__init__.py": b""}, "unexpected top-level path"),
+        (frozenset(), {"tests/test_leak.py": b""}, "unexpected top-level path"),
+    ),
+)
+def test_wheel_validation_rejects_incomplete_or_widened_product_payload(
+    tmp_path: Path,
+    omit_files: frozenset[str],
+    extra_payloads: dict[str, bytes] | None,
+    error: str,
+) -> None:
+    wheel = _write_test_wheel(
+        tmp_path / "agent_libos-1.0.0-py3-none-any.whl",
+        omit_files=omit_files,
+        extra_payloads=extra_payloads,
+    )
+
+    with pytest.raises(ValueError, match=error):
+        _validate_wheel(wheel, "1.0.0")
 
 
 def test_release_artifacts_require_the_complete_builtin_skill_catalog() -> None:
@@ -1393,7 +1439,7 @@ def test_canonical_release_docs_cover_artifacts_and_clean_install_readback() -> 
     assert "downloaded file differs from canonical file" in releasing
     assert 'uv venv --python 3.11 "$RELEASE_READBACK_DIR/venv"' in releasing
     assert '"$RELEASE_READBACK_BIN/agent-libos" --db local demo' in releasing
-    for entrypoint in EXPECTED_CONSOLE_SCRIPTS:
+    for entrypoint in CORE_CONSOLE_SCRIPTS:
         assert f'"$RELEASE_READBACK_BIN/{entrypoint}" --help' in releasing
 
 
@@ -1594,6 +1640,9 @@ def test_release_docs_distinguish_windows_ci_from_remaining_environment_gates(
 def test_console_entrypoint_registry_and_wheel_contract_are_exact() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["scripts"] == EXPECTED_CONSOLE_SCRIPTS
+    assert EXPECTED_CONSOLE_SCRIPTS == {**CORE_CONSOLE_SCRIPTS, **PRODUCT_CONSOLE_SCRIPTS}
+    assert not CORE_CONSOLE_SCRIPTS.keys() & PRODUCT_CONSOLE_SCRIPTS.keys()
+    assert PRODUCT_CONSOLE_SCRIPTS == {"cod-agent": "cod_agent.cli:main"}
 
     valid = "\n".join(
         ["[console_scripts]"]
@@ -1605,21 +1654,39 @@ def test_console_entrypoint_registry_and_wheel_contract_are_exact() -> None:
         valid.replace(b"agent-libos-migrate-tool-groups = ", b"removed = "),
         valid.replace(b"agent_libos.api.cli:cli", b"agent_libos.api.cli:main"),
         valid + b"\nunexpected = package.module:main\n",
+        valid.replace(b"cod-agent = cod_agent.cli:main", b""),
+        valid.replace(b"cod_agent.cli:main", b"cod_agent.cli:run"),
     ):
         with pytest.raises(ValueError, match="wheel console entry points mismatch"):
             _validate_console_scripts(invalid)
 
 
 def test_release_documentation_covers_every_console_script() -> None:
-    for path in (
-        ROOT / "README.md",
-        ROOT / "docs" / "cli.md",
-        ROOT / "docs" / "development.md",
-        ROOT / "docs" / "release_status.md",
+    documented: set[str] = set()
+    for paths, entrypoints in (
+        (
+            (
+                ROOT / "README.md",
+                ROOT / "docs" / "cli.md",
+                ROOT / "docs" / "development.md",
+                ROOT / "docs" / "release_status.md",
+            ),
+            CORE_CONSOLE_SCRIPTS,
+        ),
+        (
+            (
+                ROOT / "docs" / "cod-agent" / "student-guide.md",
+                ROOT / "docs" / "cod-agent" / "ta-guide.md",
+            ),
+            PRODUCT_CONSOLE_SCRIPTS,
+        ),
     ):
-        text = path.read_text(encoding="utf-8")
-        for entrypoint in EXPECTED_CONSOLE_SCRIPTS:
-            assert entrypoint in text, f"{path.relative_to(ROOT)} omits {entrypoint}"
+        for path in paths:
+            text = path.read_text(encoding="utf-8")
+            for entrypoint in entrypoints:
+                assert entrypoint in text, f"{path.relative_to(ROOT)} omits {entrypoint}"
+                documented.add(entrypoint)
+    assert documented == set(EXPECTED_CONSOLE_SCRIPTS)
 
 
 def test_anonymity_checklist_covers_exact_tree_history_and_binary_artifacts() -> None:
@@ -2749,7 +2816,7 @@ def test_release_workflow_preserves_and_clean_installs_validated_artifacts() -> 
         assert "activation.payload['result']['package_sha256']" not in command
         assert "refreshed['package_sha256'] == selected['package_sha256']" in command
         assert "refreshed['active'] is True" in command
-        for entrypoint in EXPECTED_CONSOLE_SCRIPTS:
+        for entrypoint in CORE_CONSOLE_SCRIPTS:
             assert f'/{entrypoint}" --help' in command
     sdist_step = str(sdist_install_step["run"])
     assert ('"$GITHUB_WORKSPACE/scripts/smoke_tui_terminal.py" '

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from agent_libos.api.interactive_coding import cancel_coding_process
 from agent_libos.api.tui.errors import WorkbenchInputError
+from agent_libos.api.tui.product import TurnResources
 from agent_libos.models.authority_manifest import TaskAuthorityManifest
 from agent_libos.models.data_flow import DataFlowContext
 from agent_libos.models.exceptions import CapabilityDenied, HumanApprovalRequired, NotFound, ProcessError, ValidationError
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
     from agent_libos import Runtime
     from agent_libos.api.tui.history import Command, History
     from agent_libos.api.tui.presentation import TuiPresentation
+    from agent_libos.api.tui.product import WorkbenchProduct
     from agent_libos.substrate import CommandResult as ShellResult
 
 
@@ -64,7 +66,10 @@ def _grant(resource: str, *rights: str, **extra: Any) -> dict[str, Any]:
 class ProjectOperations:
     """Interactive Host commands use dedicated PIDs and never schedule an LLM."""
 
-    def __init__(self, runtime: Runtime, history: History, presentation: TuiPresentation) -> None:
+    def __init__(self, runtime: Runtime, history: History, presentation: TuiPresentation,
+                 *, product: WorkbenchProduct | None = None) -> None:
+        self._product = product
+        self._directory_resource = runtime.filesystem.directory_resource_for
         self._processes = runtime.process
         self._list_children = runtime.uow.processes.list_child_processes
         self._capability = runtime.capability
@@ -100,9 +105,30 @@ class ProjectOperations:
                  else config.allowlist_auto_else_ask_level)
         return _grant(config.policy_resource, "execute", constraints={config.policy_capability_key: level})
 
+    _PRODUCT_MANIFEST_KEYS = frozenset({
+        "authorized_capabilities", "approval_policy", "resource_budget", "permitted_effects", "data_flow_policy",
+    })
+
+    def turn_resources(self) -> TurnResources:
+        """Resource names a Host product may grant in its per-turn contract."""
+        return TurnResources(
+            human=self._config.runtime.default_human_resource,
+            workspace=self._workspace_resource,
+            git=self._git_resource,
+            shell_policy=self._shell_grant(),
+            directory=self._directory_resource,
+        )
+
     def manifest(self, metadata: dict[str, Any]) -> dict[str, Any]:
         """Compile an explicit non-delegable launch contract for one coding turn."""
         self._require_trust()
+        custom = self._product.turn_manifest(self.turn_resources()) if self._product is not None else None
+        if custom is not None:
+            unknown = set(custom) - self._PRODUCT_MANIFEST_KEYS
+            if unknown:
+                raise ValidationError(f"Product turn manifest has unsupported fields: {sorted(unknown)}")
+            # Identity and binding metadata always come from the workbench.
+            return {"issued_by": "tui.host", "metadata": self._host_metadata("turn", metadata), **custom}
         fs = self._workspace_resource
         return {
             "issued_by": "tui.host",

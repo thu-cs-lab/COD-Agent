@@ -15,6 +15,10 @@ from .workspace import LabeledText, Snapshot, turn_diff
 if TYPE_CHECKING:
     from agent_libos import Runtime
 
+# Operations the transcript shows as steps, and the steps whose receipts it can release.
+_STEP_KINDS = frozenset({"llm_request", "tool_call"})
+_CODING_STEPS = frozenset({"tool.run_shell_command", "tool.edit_text_file"})
+
 
 class TurnEvidence:
     def __init__(self, runtime: Runtime, history: History, *, human: str | None = None, channel: str = "tui") -> None:
@@ -129,22 +133,36 @@ class TurnEvidence:
         requests = (self._requests.get(key) for key in refs.get("human_request", []))
         return self._requests_in_window(pid, requests, turn.created_at, min(refs["sealed_at"]))
 
+    def _pages(self, turn: Turn, pid: str, *, through: str | None = None) -> Iterator[OperationRecord]:
+        """A PID's operations since the turn started, newest first, page by page.
+
+        Tool calls start syscall and primitive operations under the same PID,
+        so the newest page alone holds only part of a busy turn's steps.
+        """
+        cursor = None
+        while True:
+            page = self._evidence.list_operations(pid=pid, limit=self._limit, cursor=cursor, started_through=through)
+            for op in page:
+                if op.started_at < turn.created_at:
+                    return
+                yield op
+            if not page or len(page) < self._limit:
+                return
+            cursor = page[-1].operation_id
+
     def freeze(self, turn: Turn, pids: list[str], *, through: str) -> list[tuple[str, str]]:
         refs = []
         for pid in pids:
-            cursor = None
-            while True:
-                page = self._evidence.list_operations(pid=pid, limit=self._limit, cursor=cursor, started_through=through)
-                for op in page:
-                    if op.started_at < turn.created_at or (op.completed_at or op.updated_at) > through:
-                        continue
-                    if cursor is None and op.kind.value in {"llm_request", "tool_call"}:
-                        refs.append(("operation", op.operation_id))
-                    if op.completed_at and op.name in {"tool.run_shell_command", "tool.edit_text_file"}:
-                        refs.append(("coding_step", op.operation_id))
-                if len(page) < self._limit or page[-1].started_at < turn.created_at:
-                    break
-                cursor = page[-1].operation_id
+            steps = 0
+            for op in self._pages(turn, pid, through=through):
+                if (op.completed_at or op.updated_at) > through:
+                    continue
+                # The newest model requests and tool calls, up to the snapshot limit.
+                if op.kind.value in _STEP_KINDS and steps < self._limit:
+                    refs.append(("operation", op.operation_id))
+                    steps += 1
+                if op.completed_at and op.name in _CODING_STEPS:
+                    refs.append(("coding_step", op.operation_id))
             requests = self._requests.list(pid=pid, newest=True, limit=self._limit, created_through=through)
             refs.extend(("human_request", req.request_id)
                         for req in self._requests_in_window(pid, requests, turn.created_at, through))
@@ -156,5 +174,10 @@ class TurnEvidence:
             end = min(refs["sealed_at"])
             return [op for key in ids if (op := self._evidence.get_operation(key)) and op.pid == pid
                     and turn.created_at <= op.started_at <= end and (op.completed_at or op.updated_at) <= end]
-        return [op for op in self._evidence.list_operations(pid=pid, limit=self._limit)
-                if op.started_at >= turn.created_at]
+        steps = []
+        for op in self._pages(turn, pid):
+            if op.kind.value in _STEP_KINDS:
+                steps.append(op)
+                if len(steps) >= self._limit:
+                    break
+        return steps
