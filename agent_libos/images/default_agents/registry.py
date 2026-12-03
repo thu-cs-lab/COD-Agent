@@ -15,24 +15,36 @@ from agent_libos.models import AgentImage
 
 
 def build_default_images(config: AgentLibOSConfig = DEFAULT_CONFIG) -> dict[str, AgentImage]:
-    images = [
-        build_base_agent_image(config),
-        build_coding_agent_image(config),
-        build_maintenance_agent_image(config),
-        build_research_agent_image(config),
-        build_analysis_agent_image(config),
-        build_operator_agent_image(config),
-        build_toolmaker_agent_image(config),
-        build_review_agent_image(config),
-        build_context_compressor_image(),
-    ]
-    if config.runtime.coding_image_id == CURRENT_CODING_IMAGE_ID:
+    # With a Host-supplied coding image the Host registers its own AgentImage
+    # under runtime.coding_image_id after Runtime.open; building the built-in
+    # one (or its legacy alias) here would claim that id first.
+    host_coding_image = config.runtime.coding_image_source == "host"
+    images = [build_base_agent_image(config)]
+    if not host_coding_image:
+        images.append(build_coding_agent_image(config))
+    images.extend(
+        [
+            build_maintenance_agent_image(config),
+            build_research_agent_image(config),
+            build_analysis_agent_image(config),
+            build_operator_agent_image(config),
+            build_toolmaker_agent_image(config),
+            build_review_agent_image(config),
+            build_context_compressor_image(),
+        ]
+    )
+    if not host_coding_image and config.runtime.coding_image_id == CURRENT_CODING_IMAGE_ID:
         images.append(build_coding_agent_image(config, image_id=LEGACY_CODING_IMAGE_ID))
     by_id: dict[str, AgentImage] = {}
     for image in images:
         if image.image_id in by_id:
             raise ValueError(f"built-in AgentImage ids must be unique: {image.image_id}")
         by_id[image.image_id] = image
+    if host_coding_image and config.runtime.coding_image_id in by_id:
+        raise ValueError(
+            "runtime.coding_image_id must not reuse a built-in AgentImage id when "
+            f"runtime.coding_image_source is host: {config.runtime.coding_image_id}"
+        )
     return by_id
 
 

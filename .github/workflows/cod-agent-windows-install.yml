@@ -1,0 +1,239 @@
+name: cod-agent windows install
+
+# Runs the student one-line installer on real Windows runners: a release is
+# built from this commit, served from 127.0.0.1, and installed with the exact
+# command of docs/cod-agent/student-guide.md (from cmd.exe through Windows
+# PowerShell 5.1, and from PowerShell 7), on x64 and ARM64.
+
+on:
+  push:
+    paths:
+      - "install/**"
+      - "cod_agent/**"
+      - "scripts/build_cod_agent_release.py"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/cod-agent-windows-install.yml"
+  pull_request:
+    paths:
+      - "install/**"
+      - "cod_agent/**"
+      - "scripts/build_cod_agent_release.py"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/cod-agent-windows-install.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: cod-agent-windows-install-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    name: build release
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.32"
+
+      - name: Install release build tools
+        run: uv sync --frozen --no-dev --group release
+
+      - name: Build a release served from 127.0.0.1
+        run: >-
+          uv run --frozen --no-dev --group release
+          python scripts/build_cod_agent_release.py
+          --base-url http://127.0.0.1:8765
+          --out "$RUNNER_TEMP/cod-agent-release"
+
+      - name: Keep the release for the install jobs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cod-agent-release-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cod-agent-release
+          if-no-files-found: error
+          retention-days: 14
+
+  install:
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x64, cmd + Windows PowerShell 5.1
+            runner: windows-latest
+            host: cmd
+          - name: x64, PowerShell 7, non-ASCII COD_AGENT_HOME
+            runner: windows-latest
+            host: pwsh
+          - name: ARM64, cmd + Windows PowerShell 5.1
+            runner: windows-11-arm
+            host: cmd
+
+    name: install (${{ matrix.name }})
+
+    env:
+      # Hosted runners are outside mainland China: use the official sources
+      # instead of the TUNA/NJU defaults (values set here win, as for students).
+      UV_DEFAULT_INDEX: https://pypi.org/simple
+      UV_PYTHON_INSTALL_MIRROR: https://github.com/astral-sh/python-build-standalone/releases/download
+
+    steps:
+      - name: Download the release
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: cod-agent-release-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release
+
+      - name: Serve the release on 127.0.0.1:8765
+        shell: pwsh
+        run: |
+          # A tiny static server that outlives this step (Start-Process).  Like
+          # the course site (docs/cod-agent/ta-guide.md section 3) it sends .ps1,
+          # .sh and .txt as text/plain; under /octet/ it sends everything as
+          # application/octet-stream, the default of an unconfigured nginx.
+          $server = @'
+          param([string]$Root)
+          $listener = [System.Net.HttpListener]::new()
+          $listener.Prefixes.Add('http://127.0.0.1:8765/')
+          $listener.Start()
+          while ($listener.IsListening) {
+            $context = $listener.GetContext()
+            $name = [Uri]::UnescapeDataString($context.Request.Url.AbsolutePath.TrimStart('/'))
+            $octet = $name.StartsWith('octet/')
+            if ($octet) { $name = $name.Substring(6) }
+            $path = Join-Path $Root $name
+            if ($name -and -not $name.Contains('..') -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+              $bytes = [IO.File]::ReadAllBytes($path)
+              $type = 'application/octet-stream'
+              if (-not $octet -and @('.ps1', '.sh', '.txt') -contains [IO.Path]::GetExtension($name)) { $type = 'text/plain' }
+              $context.Response.ContentType = $type
+              $context.Response.ContentLength64 = $bytes.Length
+              $context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+            } else {
+              $context.Response.StatusCode = 404
+            }
+            $context.Response.Close()
+          }
+          '@
+          $script = Join-Path $env:RUNNER_TEMP 'serve-release.ps1'
+          Set-Content -LiteralPath $script -Value $server -Encoding utf8
+          Start-Process -FilePath (Get-Command pwsh -ErrorAction Stop).Source -WindowStyle Hidden -ArgumentList @(
+            '-NoProfile', '-File', $script, '-Root', (Join-Path $env:RUNNER_TEMP 'release'))
+          foreach ($attempt in 1..30) {
+            try {
+              Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8765/install.ps1' | Out-Null
+              Write-Host 'release server is up'
+              exit 0
+            } catch {
+              Start-Sleep -Seconds 1
+            }
+          }
+          throw 'release server did not start'
+
+      - name: Describe the runner
+        shell: pwsh
+        run: |
+          Write-Host "OS: $([Environment]::OSVersion.VersionString); arch: $env:PROCESSOR_ARCHITECTURE"
+          Write-Host "Windows PowerShell: $(powershell -NoProfile -Command '$PSVersionTable.PSVersion.ToString()')"
+          $uv = Get-Command uv -ErrorAction SilentlyContinue
+          if ($uv) { Write-Host "uv already on PATH: $($uv.Source)" } else { Write-Host 'uv is not on PATH (the installer bootstraps it)' }
+
+      - name: Report what Windows PowerShell 5.1 irm returns for each content type
+        shell: pwsh
+        run: |
+          # Diagnostic only: shows whether `irm | iex` needs the text/plain setting.
+          foreach ($url in @('http://127.0.0.1:8765/install.ps1', 'http://127.0.0.1:8765/octet/install.ps1')) {
+            $command = "`$r = irm '$url'; '{0} -> {1} ({2} chars or items)' -f '$url', `$r.GetType().FullName, `$r.Length"
+            powershell -NoProfile -Command $command
+          }
+
+      - name: Point COD_AGENT_HOME at a non-ASCII folder with a space
+        if: matrix.host == 'pwsh'
+        shell: pwsh
+        run: |
+          $home2 = Join-Path $env:RUNNER_TEMP ("COD " + [char]0x6D4B + [char]0x8BD5)
+          New-Item -ItemType Directory -Force -Path $home2 | Out-Null
+          "COD_AGENT_HOME=$home2" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install as a student would (cmd -> Windows PowerShell 5.1)
+        if: matrix.host == 'cmd'
+        shell: cmd
+        run: powershell -ExecutionPolicy ByPass -c "irm http://127.0.0.1:8765/install.ps1 | iex"
+
+      - name: Install as a student would (PowerShell 7)
+        if: matrix.host == 'pwsh'
+        shell: pwsh
+        run: irm http://127.0.0.1:8765/install.ps1 | iex
+
+      - name: Check the installed command
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:USERPROFILE '.local\bin'
+          $exe = Join-Path $bin 'cod-agent.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "cod-agent.exe is missing from $bin" }
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          $onPath = @($userPath -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ieq $bin) })
+          if (-not $onPath) { throw "the user PATH does not contain ${bin}: $userPath" }
+          "$bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "cod-agent --version exited with $LASTEXITCODE" }
+
+      - name: Run the non-interactive commands in a lab folder
+        shell: pwsh
+        # No PYTHONUTF8: students run with the ANSI code page, so text files
+        # COD-Agent writes without an explicit encoding would fail here.
+        run: |
+          $lab = Join-Path $env:RUNNER_TEMP 'lab3'
+          New-Item -ItemType Directory -Force -Path $lab | Out-Null
+          Set-Location $lab
+          git init -q
+          cod-agent --help
+          if ($LASTEXITCODE -ne 0) { throw "cod-agent --help exited with $LASTEXITCODE" }
+          cod-agent doctor --no-model
+          if ($LASTEXITCODE -ne 0) { throw "cod-agent doctor exited with $LASTEXITCODE" }
+          cod-agent docs status
+          if ($LASTEXITCODE -ne 0) { throw "cod-agent docs status exited with $LASTEXITCODE" }
+          cod-agent report
+          if ($LASTEXITCODE -ne 0) { throw "cod-agent report exited with $LASTEXITCODE" }
+          $reports = @(Get-ChildItem -LiteralPath (Join-Path $lab '.cod-agent\reports') -Filter '*.md')
+          if ($reports.Count -ne 1) { throw "expected one exported report, found $($reports.Count)" }
+          $ignored = git status --porcelain --untracked-files=all
+          if ($ignored) { throw ".cod-agent/ shows up in git status: $ignored" }
+          'deepseek-test-key' | cod-agent setup --provider deepseek --key-stdin --no-test
+          if ($LASTEXITCODE -ne 0) { throw "cod-agent setup exited with $LASTEXITCODE" }
+
+      - name: Install again over the first install (update path)
+        if: matrix.host == 'cmd'
+        shell: cmd
+        run: powershell -ExecutionPolicy ByPass -c "irm http://127.0.0.1:8765/install.ps1 | iex"
+
+      - name: Uninstall as the student guide says
+        shell: pwsh
+        run: |
+          $uv = Get-Command uv -ErrorAction SilentlyContinue
+          $uvExe = if ($uv) { $uv.Source } else { Join-Path $env:USERPROFILE '.local\bin\uv.exe' }
+          & $uvExe tool uninstall agent-libos
+          if ($LASTEXITCODE -ne 0) { throw "uv tool uninstall exited with $LASTEXITCODE" }
+          if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.local\bin\cod-agent.exe')) {
+            throw 'cod-agent.exe is still installed after uv tool uninstall'
+          }

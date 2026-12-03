@@ -1022,7 +1022,10 @@ longer defines.
   conservatively before any model-selected tool call is dispatched. Canonical
   `reasoning_tokens` remains an output-token subset and is never added to output
   or total charges; zero, missing, and invalid counters remain distinguishable
-  in retained evidence.
+  in retained evidence. A profile's `reserved_completion_tokens` widens only the
+  reserved completion envelope (between `max_tokens` and the per-call total) for
+  providers that bill reasoning beyond the requested `max_tokens`; requests
+  still ask for `max_tokens`, and usage above the reserve still stops the process.
 - `llm-provider-attempt-traces-are-bounded-redacted-and-logically-accounted`:
   built-in-client attempts are explicit, bounded, and stripped of credentials,
   opaque Provider blobs, and raw failure bodies; all attempts remain inside one
@@ -1559,6 +1562,42 @@ longer defines.
   when the event contributes a fact to the digest.
   Legacy metadata without label provenance is omitted, except for Skill IDs
   already visible to the process.
+- `cod-agent-product-files-never-follow-links`: COD-Agent writes its own
+  project files (`.cod-agent/`, its `.gitignore`, the usage log, state,
+  reports and the scratch folders) only as real files and folders. A cloned
+  repository can commit links there; they are refused rather than written
+  through (the log is opened without following links, the state file is
+  replaced, never followed), and the workbench does not start until they are
+  removed. On Windows a link is a symbolic link, a junction or another
+  reparse point that names a path; OneDrive's cloud placeholders are
+  ordinary entries.
+- `cod-agent-course-shell-is-exact-host-issued`: COD-Agent course tools
+  (`hdl_lint`, `hdl_simulate`, `env_check`) reach the shell only through exact
+  Host-issued authority rules that pin the argv prefix and shape, the working
+  folder and the timeout. Outputs stay under `.cod-agent/work`, model-written
+  HDL is screened for code-execution constructs and for parameter values that
+  could spell a path for a module's file-name parameter (wide types, selects,
+  calls, built strings) before any build (any spelling
+  that a case-insensitive or Windows file system resolves to `.cod-agent`
+  counts as model-written, and such aliases of `.cod-agent` and `.git` are
+  refused as tool paths), course-tool children get a HOME outside the
+  model-writable scratch, other executables are denied, and a denial never
+  escalates to a Human approval.
+- `shell-child-environment-is-host-confined`: shell children get a
+  Host-defined environment. `shell.env_passthrough` copies only the listed
+  variables and cannot override Host-controlled ones, children never load
+  Python user site packages (`PYTHONNOUSERSITE=1`), and a configured
+  `shell.child_home` must be a real directory inside the workspace (links,
+  files and escaping paths are refused). The Runtime binds this policy to its
+  local substrate.
+- `approval-preview-path-display-is-lexically-confined`: approval previews
+  show path arguments only when they lexically stay inside the workspace;
+  traversal, outside, home-relative, URL, credential-bearing and non-ASCII
+  arguments stay redacted, and display changes never alter the bound argv
+  digest.
+- `display-decoded-sources-stay-read-only`: GBK/GB18030 sources may be shown
+  with a `decoded_as` marker and a digest of the raw bytes, but edits still
+  require UTF-8 and binary or undecodable files stay refused.
 
 ## Known Test Gaps
 

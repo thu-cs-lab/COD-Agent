@@ -33,7 +33,8 @@ from agent_libos.llm.client import (
     llm_error_internal_observation,
 )
 from agent_libos.llm.interactive import (
-    ATTACHED_MODE, CODING_COMPLETION_CONTRACT, ONE_SHOT_MODE, coding_root, conversation_for, workspace_coding_process,
+    ATTACHED_MODE, CODING_COMPLETION_CONTRACT, ONE_SHOT_MODE, coding_root, conversation_for, interactive_posture,
+    workspace_coding_process,
     InteractiveModelCallNotStarted, interactive_model_request,
 )
 from agent_libos.llm.action_parser import parse_json_action
@@ -252,6 +253,7 @@ class _LLMCallState:
     provider_tools_enabled: bool = True
     temperature: float = 0.0
     max_tokens: int = 0
+    reserved_completion_tokens: int | None = None
     max_input_tokens_per_call: int = 0
     max_total_tokens_per_call: int = 0
     estimated_input_tokens: int = 0
@@ -2099,7 +2101,7 @@ class LLMProcessExecutor:
             system_prompt += "\n\n" + CODING_COMPLETION_CONTRACT
             conversation = conversation_for(pid)
             if conversation is not None:
-                user_prompt += "\n\n" + conversation.instruction()
+                user_prompt += "\n\n" + conversation.instruction(interactive_posture(image))
             user_prompt += "\n\n" + (ATTACHED_MODE if conversation else ONE_SHOT_MODE)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         user_message: dict[str, Any] = {
@@ -6129,6 +6131,7 @@ class LLMProcessExecutor:
         )
         state.temperature = resolved.temperature
         state.max_tokens = resolved.max_tokens
+        state.reserved_completion_tokens = resolved.reserved_completion_tokens
         self._update_llm_request_options(
             state,
             response_scope_fingerprint=response_scope_fingerprint,
@@ -7010,6 +7013,7 @@ class LLMProcessExecutor:
         )
         state.temperature = float(prepared_request["temperature"])
         state.max_tokens = int(prepared_request["max_tokens"])
+        state.reserved_completion_tokens = resolved.reserved_completion_tokens
         state.egress_payload = dict(prepared_request.get("egress_payload") or {})
         if getattr(state.client, "provider_tools", None) is not None:
             if (
@@ -7919,20 +7923,26 @@ class LLMProcessExecutor:
         )
         if state.replay_request is not None:
             state.estimated_input_tokens = state.replay_request.estimated_input_tokens
+        # Reasoning providers may bill completion tokens beyond the requested
+        # max_tokens; a Host-configured reserve widens the envelope, never the request.
+        reserved_completion_tokens = max(
+            state.max_tokens,
+            min(state.reserved_completion_tokens or 0, state.max_total_tokens_per_call),
+        )
         reserved_total_tokens = min(
             state.max_total_tokens_per_call,
-            state.max_input_tokens_per_call + state.max_tokens,
+            state.max_input_tokens_per_call + reserved_completion_tokens,
         )
         state.resource_envelope = ResourceUsage(
             llm_calls=1,
             llm_prompt_tokens=state.max_input_tokens_per_call,
-            llm_completion_tokens=state.max_tokens,
+            llm_completion_tokens=reserved_completion_tokens,
             llm_total_tokens=reserved_total_tokens,
         )
         envelope = {
             "llm_calls": 1,
             "llm_prompt_tokens": state.max_input_tokens_per_call,
-            "llm_completion_tokens": state.max_tokens,
+            "llm_completion_tokens": reserved_completion_tokens,
             "llm_total_tokens": reserved_total_tokens,
         }
         state.resource_envelope_sha256 = hashlib.sha256(
@@ -7947,6 +7957,8 @@ class LLMProcessExecutor:
             "reserved_total_tokens": reserved_total_tokens,
             "resource_envelope_sha256": state.resource_envelope_sha256,
         }
+        if reserved_completion_tokens != state.max_tokens:
+            state.request_options["llm_budget"]["reserved_completion_tokens"] = reserved_completion_tokens
 
         if state.estimated_input_tokens > state.max_input_tokens_per_call:
             self._deny_llm_budget_admission(

@@ -15,7 +15,7 @@ from .presentation import terminal_text
 
 
 _TURN_HEADER = re.compile(
-    r"^\[(?:added|deleted|modified)(?:, contents (?:unavailable|truncated))?\] (.+)$"
+    r"^\[(?:added|deleted|modified)(?:, contents (?:unavailable|truncated)|, encoding [\w-]+(?: -> [\w-]+)?)?\] (.+)$"
     r"|^\[(?:binary changed|baseline unavailable|final state unavailable|recorded file operation, baseline unavailable)\] (.+)$"
 )
 _GIT_PAIR = re.compile(r'("(?:[^"\\]|\\.)*"|\S+) ("(?:[^"\\]|\\.)*"|\S+)$')

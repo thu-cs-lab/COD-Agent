@@ -13,6 +13,7 @@ import http.client
 import inspect
 import ipaddress
 import json
+import locale
 import math
 import os
 import re
@@ -40,6 +41,11 @@ from urllib.parse import urlsplit
 import psutil
 
 from agent_libos.config import DEFAULT_CONFIG, GitDefaults
+from agent_libos.config.defaults import (
+    ShellDefaults,
+    is_host_controlled_shell_env_name,
+    shell_child_home_parts,
+)
 from agent_libos.models import (
     ExternalEffectClassification,
     ExternalEffectRollbackClass,
@@ -181,6 +187,17 @@ class _ProtectedMetadataDeleteDenied(CapabilityDenied, ProviderEffectNotStarted)
 
 class _McpStdioDispatchNotStarted(ValidationError, ProviderEffectNotStarted):
     """A stdio target failed closed before a child process was created."""
+
+
+class _ShellChildHomeRejected(ValidationError, ProviderEffectNotStarted):
+    """The configured shell child HOME was refused before any process started."""
+
+
+def _stat_is_link_or_reparse(info: os.stat_result) -> bool:
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attributes = getattr(info, "st_file_attributes", 0) or 0
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 
 class _McpStdioDispatchStarted(ValidationError):
@@ -3266,8 +3283,38 @@ class LocalClockProvider:
         raise ValueError(f"unsupported clock external effect operation: {operation}")
 
 
+def _shell_output_fallback_encoding() -> str | None:
+    """Return the codec tried when child output is not strict UTF-8.
+
+    Windows tools write in the ANSI code page (for example cp936 on Chinese
+    systems); elsewhere legacy Chinese output is GBK/GB18030. None means no
+    fallback (the locale already is UTF-8).
+    """
+
+    if os.name == "nt":
+        getter = getattr(locale, "getencoding", None)
+        try:
+            name = getter() if callable(getter) else locale.getpreferredencoding(False)
+        except (AttributeError, ValueError, OSError):
+            return None
+    else:
+        name = "gb18030"
+    try:
+        normalized = codecs.lookup(name).name
+    except (LookupError, TypeError):
+        return None
+    return None if normalized == "utf-8" else normalized
+
+
 class _BoundedUnicodePipeCapture:
-    """Drain one subprocess pipe while retaining at most ``limit`` characters."""
+    """Drain one subprocess pipe while retaining at most ``limit`` characters.
+
+    Output is decoded as strict UTF-8. On the first invalid sequence every
+    retained byte is decoded again with the platform fallback codec (strict);
+    if that fails too, UTF-8 with replacement characters is used, as before.
+    ``encoding`` names the codec of the final text and ``lossy`` reports
+    replacement decoding.
+    """
 
     _READ_BYTES = 4_096
 
@@ -3277,6 +3324,7 @@ class _BoundedUnicodePipeCapture:
         *,
         limit: int,
         overflow_event: threading.Event,
+        fallback_encoding: str | None = None,
     ) -> None:
         self.stream = stream
         self.limit = limit
@@ -3285,20 +3333,27 @@ class _BoundedUnicodePipeCapture:
         self.characters = 0
         self.truncated = False
         self.error: BaseException | None = None
+        self.encoding = "utf-8"
+        self.lossy = False
+        self._fallback_encoding = fallback_encoding
+        # Bytes read so far, kept only while a codec switch is still possible.
+        # Reading stops at the character limit, so this stays bounded by
+        # roughly four bytes per retained character plus one read.
+        self._raw: bytearray | None = bytearray()
+        self._decoder: Any = codecs.getincrementaldecoder("utf-8")(errors="strict")
 
     @property
     def text(self) -> str:
         return "".join(self.chunks)
 
     def run(self) -> None:
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         try:
             while True:
                 chunk = os.read(self.stream.fileno(), self._READ_BYTES)
                 if not chunk:
-                    self._append(decoder.decode(b"", final=True))
+                    self._decode(b"", final=True)
                     return
-                if not self._append(decoder.decode(chunk, final=False)):
+                if not self._decode(chunk, final=False):
                     return
         except BaseException as exc:
             self.error = exc
@@ -3306,6 +3361,33 @@ class _BoundedUnicodePipeCapture:
         finally:
             with contextlib.suppress(OSError, ValueError):
                 self.stream.close()
+
+    def _decode(self, chunk: bytes, *, final: bool) -> bool:
+        if self._raw is not None:
+            self._raw.extend(chunk)
+        try:
+            return self._append(self._decoder.decode(chunk, final=final))
+        except UnicodeDecodeError:
+            return self._decode_again(final=final)
+
+    def _decode_again(self, *, final: bool) -> bool:
+        raw = bytes(self._raw or b"")
+        while True:
+            if self.encoding == "utf-8" and self._fallback_encoding is not None:
+                self.encoding = self._fallback_encoding
+                errors = "strict"
+            else:
+                self.encoding = "utf-8"
+                self.lossy = True
+                self._raw = None
+                errors = "replace"
+            self._decoder = codecs.getincrementaldecoder(self.encoding)(errors=errors)
+            self.chunks = []
+            self.characters = 0
+            try:
+                return self._append(self._decoder.decode(raw, final=final))
+            except UnicodeDecodeError:
+                continue
 
     def _append(self, value: str) -> bool:
         if not value:
@@ -3352,16 +3434,24 @@ class LocalShellProvider:
         cwd: str | Path,
         *,
         git_config: GitDefaults | None = None,
+        shell_config: ShellDefaults | None = None,
     ):
         self.cwd = Path(cwd).resolve()
         self._git_config = git_config
         self._git_read_guard: LocalGitProvider | None = None
+        self._shell_config = shell_config
 
     @property
     def git_config(self) -> GitDefaults:
         """Return the effective Git policy used by raw Git read guards."""
 
         return self._git_config or DEFAULT_CONFIG.git
+
+    @property
+    def shell_config(self) -> ShellDefaults:
+        """Return the shell policy for child environments (passthrough, HOME)."""
+
+        return self._shell_config or _SHELL_DEFAULTS
 
     def bind_runtime_git_config(self, git_config: GitDefaults) -> None:
         """Bind the Runtime-owned Git policy used by legacy raw read guards."""
@@ -3375,6 +3465,11 @@ class LocalShellProvider:
                 "a different configuration"
             )
         self._git_config = git_config
+
+    def bind_runtime_shell_config(self, shell_config: ShellDefaults) -> None:
+        """Bind the Runtime-owned shell policy used for child environments."""
+
+        self._shell_config = shell_config
 
     def resolve_argv(self, argv: list[str], *, cwd: str | None = None) -> list[str]:
         return self._resolve_argv0(argv, self._resolve_cwd(cwd))
@@ -3400,6 +3495,7 @@ class LocalShellProvider:
             selected_cwd,
             executable_snapshot,
         )
+        child_home = self._prepare_child_home()
         return self._execute_shell_process(
             argv=argv,
             checked_argv=checked_argv,
@@ -3409,7 +3505,48 @@ class LocalShellProvider:
             limits=limits,
             stdout_limit=stdout_limit,
             stderr_limit=stderr_limit,
+            child_home=child_home,
         )
+
+    def _prepare_child_home(self) -> Path:
+        """Return the directory used as HOME/USERPROFILE for shell children.
+
+        Without ``shell.child_home`` this is the workspace root, as before.
+        A configured directory is created on demand one component at a time;
+        links, junctions and non-directories are refused, and the resolved
+        directory must stay inside the workspace.
+        """
+
+        configured = self.shell_config.child_home
+        if configured is None:
+            return self.cwd
+        try:
+            parts = shell_child_home_parts(configured)
+        except ValueError as exc:
+            raise _ShellChildHomeRejected(str(exc)) from exc
+        current = self.cwd
+        for part in parts:
+            current = current / part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                try:
+                    current.mkdir()
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise _ShellChildHomeRejected(
+                        "cannot create shell.child_home inside the workspace"
+                    ) from exc
+                info = current.lstat()
+            if _stat_is_link_or_reparse(info) or not stat.S_ISDIR(info.st_mode):
+                raise _ShellChildHomeRejected(
+                    "shell.child_home must be a plain directory inside the workspace"
+                )
+        resolved = current.resolve(strict=True)
+        if resolved != self.cwd and self.cwd not in resolved.parents:
+            raise _ShellChildHomeRejected("shell.child_home escapes the workspace")
+        return resolved
 
     def _prepare_shell_dispatch_argv(
         self,
@@ -3452,6 +3589,7 @@ class LocalShellProvider:
         limits: SubprocessLimits | None,
         stdout_limit: int,
         stderr_limit: int,
+        child_home: Path | None = None,
     ) -> CommandResult:
         started_at = time.monotonic()
         execution = self._launch_shell_process(
@@ -3462,6 +3600,7 @@ class LocalShellProvider:
             stdout_limit=stdout_limit,
             stderr_limit=stderr_limit,
             started_at=started_at,
+            child_home=child_home,
         )
         try:
             self._supervise_shell_process(
@@ -3483,6 +3622,7 @@ class LocalShellProvider:
         stdout_limit: int,
         stderr_limit: int,
         started_at: float,
+        child_home: Path | None = None,
     ) -> _ShellProcessExecution:
         job = self._windows_job_for_run(limits)
         proc: subprocess.Popen[bytes] | None = None
@@ -3497,7 +3637,7 @@ class LocalShellProvider:
                 checked_argv,
                 executable=popen_executable,
                 cwd=selected_cwd,
-                env=self._safe_env(),
+                env=self._safe_env(child_home=child_home),
                 shell=False,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -3510,15 +3650,18 @@ class LocalShellProvider:
             )
             assert proc.stdout is not None and proc.stderr is not None
             capture_event = threading.Event()
+            fallback_encoding = _shell_output_fallback_encoding()
             stdout_capture = _BoundedUnicodePipeCapture(
                 proc.stdout,
                 limit=stdout_limit,
                 overflow_event=capture_event,
+                fallback_encoding=fallback_encoding,
             )
             stderr_capture = _BoundedUnicodePipeCapture(
                 proc.stderr,
                 limit=stderr_limit,
                 overflow_event=capture_event,
+                fallback_encoding=fallback_encoding,
             )
             capture_threads = (
                 threading.Thread(
@@ -3841,11 +3984,32 @@ class LocalShellProvider:
             raise CapabilityDenied(f"shell working directory escapes workspace root: {cwd}")
         return target
 
-    def _safe_env(self) -> dict[str, str]:
+    def _safe_env(self, *, child_home: Path | None = None) -> dict[str, str]:
         env = {key: value for key, value in os.environ.items() if key.upper() in _SAFE_SHELL_ENV_KEYS}
+        passthrough = {
+            name.upper()
+            for name in self.shell_config.env_passthrough
+            if not is_host_controlled_shell_env_name(name)
+        }
+        if passthrough:
+            env.update(
+                {
+                    key: value
+                    for key, value in os.environ.items()
+                    if key.upper() in passthrough
+                }
+            )
         env["PATH"] = self._safe_path()
-        env["HOME"] = str(self.cwd)
-        env["USERPROFILE"] = str(self.cwd)
+        home = str(child_home or self.cwd)
+        env["HOME"] = home
+        env["USERPROFILE"] = home
+        # Children speak UTF-8 so their output decodes strictly (Python
+        # tools in particular; other programs keep their own encoding).
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        # Python helpers run by build tools (Verilator's make flow runs
+        # python3) must not load per-user site packages from the child HOME.
+        env["PYTHONNOUSERSITE"] = "1"
         env["GIT_NO_LAZY_FETCH"] = "1"
         env["GIT_OPTIONAL_LOCKS"] = "0"
         env["GIT_TERMINAL_PROMPT"] = "0"
@@ -9306,6 +9470,7 @@ class LocalResourceProviderSubstrate:
         namespace: str = _RUNTIME_DEFAULTS.workspace_namespace,
         *,
         git_config: GitDefaults | None = None,
+        shell_config: ShellDefaults | None = None,
     ):
         requested_root = (
             Path(workspace_root)
@@ -9321,8 +9486,13 @@ class LocalResourceProviderSubstrate:
         self._declared_git_config = git_config
         self._bound_runtime_git_config: GitDefaults | None = None
         self._git_config_binding_lock = threading.RLock()
+        self._declared_shell_config = shell_config
         self.clock = LocalClockProvider()
-        self.shell = LocalShellProvider(self.workspace_root, git_config=git_config)
+        self.shell = LocalShellProvider(
+            self.workspace_root,
+            git_config=git_config,
+            shell_config=shell_config,
+        )
         self.git = LocalGitProvider(self.workspace_root, config=git_config)
         self.human = LocalHumanProvider()
         self.jsonrpc = HttpJsonRpcProvider()
@@ -9381,3 +9551,20 @@ class LocalResourceProviderSubstrate:
             if replacement_git is not current_git:
                 self.git = replacement_git
             self._bound_runtime_git_config = git_config
+
+    def bind_runtime_shell_config(self, shell_config: ShellDefaults) -> None:
+        """Bind the shell child-environment policy to the Runtime configuration.
+
+        An explicit constructor policy is a caller-owned contract, so a
+        conflicting Runtime policy is rejected instead of silently choosing one.
+        """
+
+        declared = self._declared_shell_config
+        if declared is not None and declared != shell_config:
+            raise ValidationError(
+                "local substrate shell configuration does not match the "
+                "Runtime shell configuration"
+            )
+        current_shell = self.shell
+        if isinstance(current_shell, LocalShellProvider):
+            current_shell.bind_runtime_shell_config(shell_config)

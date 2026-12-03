@@ -2660,11 +2660,13 @@ class RuntimeBuilder(Generic[RuntimeT]):
                 default_workspace_root or Path.cwd().resolve(),
                 namespace=host.config.runtime.workspace_namespace,
                 git_config=host.config.git,
+                shell_config=host.config.shell,
             )
         else:
             host.substrate = substrate
             if isinstance(substrate, LocalResourceProviderSubstrate):
                 substrate.bind_runtime_git_config(host.config.git)
+                substrate.bind_runtime_shell_config(host.config.shell)
         host.workspace_root = Path(
             getattr(
                 host.substrate,

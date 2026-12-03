@@ -50,6 +50,14 @@ _LEGACY_PROFILE_ENV_KEYS = {
     "OPENAI_TIMEOUT",
     "OPENAI_VERBOSITY",
 }
+# LLMProfile provider-compatibility switches and their default values.
+_COMPATIBILITY_FIELD_DEFAULTS: Mapping[str, bool] = MappingProxyType(
+    {
+        "accept_stop_with_tool_calls": False,
+        "send_parallel_tool_calls": True,
+        "send_strict_tools": True,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -70,6 +78,8 @@ class ResolvedLLMProfile:
     provider_tools: ProviderToolsConfig | None = None
     responses_replay_configured: bool | None = None
     responses_previous_response_id_configured: bool = False
+    # Completion tokens the budget envelope reserves per call (None: max_tokens).
+    reserved_completion_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +162,13 @@ class LLMProfileRegistry:
             stale = self._test_clients.pop(selected_id, None)
         self._shutdown_client(stale)
 
+    def has_host_client(self, profile_id: str) -> bool:
+        """Whether the Host injected this profile's client, so no credential lookup applies."""
+
+        selected_id = self._normalize_profile_id(profile_id)
+        with self._lock:
+            return selected_id in self._test_clients
+
     def resolve_for_process(self, pid: str) -> ResolvedLLMProfile:
         process = self._processes.get_process(pid)
         if process is None:
@@ -232,6 +249,7 @@ class LLMProfileRegistry:
                 responses_previous_response_id_configured=(
                     snapshot.policy.responses_previous_response_id_configured
                 ),
+                reserved_completion_tokens=profile.reserved_completion_tokens,
             )
 
     @property
@@ -300,9 +318,15 @@ class LLMProfileRegistry:
         identity_profile = asdict(profile)
         # Additive optional controls must not invalidate trust for existing
         # profiles whose effective Provider behavior remains unchanged.
-        for optional_field in ("reasoning_context", "responses_replay", "prompt_layout", "provider_tools"):
+        for optional_field in ("reasoning_context", "responses_replay", "prompt_layout", "provider_tools",
+                               "reserved_completion_tokens"):
             if identity_profile.get(optional_field) is None:
                 identity_profile.pop(optional_field, None)
+        # Provider compatibility switches join the identity only when they
+        # change the default wire behavior or response acceptance.
+        for compatibility_field, default_value in _COMPATIBILITY_FIELD_DEFAULTS.items():
+            if identity_profile.get(compatibility_field) is default_value:
+                identity_profile.pop(compatibility_field, None)
         identity_profile["prompt_cache_retention"] = _normalize_prompt_cache_retention(
             profile.prompt_cache_retention,
             label=f"LLM profile {profile_id} prompt_cache_retention",
@@ -566,6 +590,9 @@ class LLMProfileRegistry:
                     False,
                 )
             ),
+            "accept_stop_with_tool_calls": bool(profile.accept_stop_with_tool_calls),
+            "send_parallel_tool_calls": bool(profile.send_parallel_tool_calls),
+            "send_strict_tools": bool(profile.send_strict_tools),
         }
 
     @staticmethod
@@ -737,6 +764,9 @@ class LLMProfileRegistry:
             raise ValidationError(
                 f"LLM profile logical_call_timeout_s must be finite and positive: {profile_id}"
             )
+        self._validate_token_bounds(profile_id, profile)
+
+    def _validate_token_bounds(self, profile_id: str, profile: LLMProfile) -> None:
         for field_name in (
             "max_tokens",
             "max_input_tokens_per_call",
@@ -777,6 +807,12 @@ class LLMProfileRegistry:
             raise ValidationError(
                 "LLM profile max_tokens must not exceed "
                 f"max_total_tokens_per_call: {profile_id}"
+            )
+        reserved = profile.reserved_completion_tokens
+        if reserved is not None and not max_tokens <= reserved <= max_total_tokens:
+            raise ValidationError(
+                "LLM profile reserved_completion_tokens must be at least max_tokens and "
+                f"at most max_total_tokens_per_call: {profile_id}"
             )
 
     def _normalize_profile_id(self, profile_id: str | None) -> str:

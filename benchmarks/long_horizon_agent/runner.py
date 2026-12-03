@@ -118,8 +118,9 @@ class _HostOracleShellProvider(LocalShellProvider):
         super().__init__(cwd)
         self._environment_root = environment_root
 
-    def _safe_env(self) -> dict[str, str]:
-        env = super()._safe_env()
+    def _safe_env(self, *, child_home: Path | None = None) -> dict[str, str]:
+        # HOME is replaced below with the oracle's private environment root.
+        env = super()._safe_env(child_home=child_home)
         temp_root = self._environment_root / "tmp"
         temp_root.mkdir(parents=True, exist_ok=True)
         for key in ("HOME", "USERPROFILE"):

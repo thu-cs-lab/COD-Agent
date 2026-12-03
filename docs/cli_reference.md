@@ -111,7 +111,7 @@ usage: agent-libos [-h] [--config CONFIG] [--db DB] [--module-manifest MODULE_MA
 ## `agent-libos tui`
 
 ```text
-usage: agent-libos tui [-h] [project]
+usage: agent-libos tui [-h] [project] [--language {zh,en}]
 ```
 
 ### Arguments
@@ -120,6 +120,7 @@ usage: agent-libos tui [-h] [project]
 | --- | --- | --- | --- |
 | `-h, --help` | no | — | show this help message and exit |
 | `[project]` | no | `'.'` | Project directory. Defaults to the current directory. |
+| `--language {zh,en}` | no | `None` | Interface language: zh (Simplified Chinese) or en. Omit to use gui.tui_language or the workbench default. |
 
 ## `agent-libos init`
 

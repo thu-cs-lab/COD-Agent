@@ -98,11 +98,17 @@ class ReadLinesOutput(BaseModel):
     content_sha256: str
     lines: list[Line]
     next_line: int | None
+    # Set (for example "gb18030") when a non-UTF-8 text file was decoded for
+    # display; such a file cannot be edited until it is converted to UTF-8.
+    decoded_as: str | None = None
 
 
 class ReadFileLinesTool(SyncAgentTool[ReadLinesArgs]):
     name = "read_file_lines"
-    description = "Read numbered lines at any offset within the Host file limit. Returns the complete file SHA-256 for edit_text_file."
+    description = (
+        "Read numbered lines at any offset within the Host file limit. Returns the complete file SHA-256 for "
+        "edit_text_file. GBK/GB18030 text is shown with decoded_as set and must be converted to UTF-8 before editing."
+    )
     args_schema = ReadLinesArgs
     output_schema = ReadLinesOutput
     policy = _READ
@@ -112,7 +118,7 @@ class ReadFileLinesTool(SyncAgentTool[ReadLinesArgs]):
         runtime = ctx.runtime
         limits = runtime.config.tools
         cwd = runtime.process.working_directory(ctx.pid)
-        source = read_coding_source(runtime, ctx.pid, args.path, cwd)
+        source = read_coding_source(runtime, ctx.pid, args.path, cwd, display_fallback=True)
         rows, next_line = source.window(args.start_line, min(args.count, limits.coding_read_lines))
         budget = limits.message_body_max_chars
         preview_limit = min(budget, limits.coding_line_preview_chars)
@@ -124,7 +130,10 @@ class ReadFileLinesTool(SyncAgentTool[ReadLinesArgs]):
                 break
             lines.append({"line": number, "text": text, "truncated": shortened})
             budget -= len(text)
-        return {"path": relpath(source.path, cwd), "content_sha256": source.sha256, "lines": lines, "next_line": next_line}
+        return {
+            "path": relpath(source.path, cwd), "content_sha256": source.sha256, "lines": lines,
+            "next_line": next_line, "decoded_as": source.decoded_as,
+        }
 
 
 class EditArgs(_WorkspaceFilesystemArgs):

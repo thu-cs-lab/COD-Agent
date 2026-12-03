@@ -780,3 +780,117 @@ def test_committed_llm_effect_with_interrupted_settlement_recovers_maximum(
         assert client.calls == 1
     finally:
         second_reopen.close()
+
+
+_RESERVED_COMPLETION_TOKENS = 50
+
+
+def _reasoning_reserve_config(reserved: int | None = _RESERVED_COMPLETION_TOKENS):
+    config = _hard_budget_config()
+    profile = replace(config.llm.profiles["default"], reserved_completion_tokens=reserved)
+    return replace(config, llm=replace(config.llm, profiles={"default": profile}))
+
+
+class ReasoningUsageClient:
+    """A provider that bills reasoning tokens beyond the requested max_tokens."""
+
+    def __init__(self, runtime: Runtime, pid_box: list[str], completion_tokens: int) -> None:
+        self.runtime = runtime
+        self.pid_box = pid_box
+        self.completion_tokens = completion_tokens
+        self.active_usage: ResourceUsage | None = None
+        self.max_output_tokens_per_call: int | None = None
+
+    def complete_action(
+        self,
+        _messages: list[dict[str, Any]],
+        _tools: list[dict[str, Any]],
+    ) -> LLMCompletion:
+        pid = self.pid_box[0]
+        active = [
+            reservation
+            for reservation in self.runtime.uow.resources.list_resource_usage_reservations(pid=pid)
+            if reservation.status is ResourceUsageReservationStatus.ACTIVE
+        ]
+        self.active_usage = active[0].usage
+        effect = self.runtime.store.list_external_effects(pid=pid)[0]
+        self.max_output_tokens_per_call = effect.provider_metadata["context"]["max_output_tokens_per_call"]
+        completion = _exit_completion()
+        completion.usage = {
+            "prompt_tokens": 5,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": 5 + self.completion_tokens,
+        }
+        return completion
+
+
+def test_reserved_completion_tokens_admit_reasoning_beyond_max_tokens() -> None:
+    runtime = Runtime.open("local", config=_reasoning_reserve_config())
+    try:
+        pid_box: list[str] = []
+        client = ReasoningUsageClient(runtime, pid_box, completion_tokens=40)
+        runtime.llm.client = client
+        pid_box.append(runtime.process.spawn(image="base-agent:v0", goal="bill reasoning tokens"))
+
+        result = runtime.run_process_once(pid_box[0])
+
+        assert result["ok"], result
+        # The request still asks for max_tokens; only the envelope is wider.
+        assert client.max_output_tokens_per_call == _MAX_OUTPUT_TOKENS
+        assert client.active_usage == ResourceUsage(
+            llm_calls=1,
+            llm_prompt_tokens=_MAX_INPUT_TOKENS,
+            llm_completion_tokens=_RESERVED_COMPLETION_TOKENS,
+            llm_total_tokens=_MAX_TOTAL_TOKENS,
+        )
+        process = runtime.process.get(pid_box[0])
+        assert process.status is ProcessStatus.EXITED
+        assert process.resource_usage.llm_completion_tokens == 40
+        reservation = runtime.uow.resources.list_resource_usage_reservations(pid=pid_box[0])[0]
+        assert reservation.status is ResourceUsageReservationStatus.SETTLED
+    finally:
+        runtime.close()
+
+
+def test_usage_above_reserved_completion_tokens_still_stops_the_process() -> None:
+    runtime = Runtime.open("local", config=_reasoning_reserve_config())
+    try:
+        pid_box: list[str] = []
+        runtime.llm.client = ReasoningUsageClient(runtime, pid_box, completion_tokens=_RESERVED_COMPLETION_TOKENS + 1)
+        pid_box.append(runtime.process.spawn(image="base-agent:v0", goal="overrun the reserve"))
+
+        result = runtime.run_process_once(pid_box[0])
+
+        assert not result["ok"]
+        assert result["resource_limit_exceeded"]
+        assert f"completion_tokens={_RESERVED_COMPLETION_TOKENS + 1}>{_RESERVED_COMPLETION_TOKENS}" in result["error"]
+        assert not any(
+            record.action == "process.exit" and record.actor == pid_box[0]
+            for record in runtime.audit.trace()
+        )
+        reservation = runtime.uow.resources.list_resource_usage_reservations(pid=pid_box[0])[0]
+        assert reservation.status is ResourceUsageReservationStatus.CHARGED_MAXIMUM
+    finally:
+        runtime.close()
+
+
+def test_default_profile_reserves_exactly_max_tokens() -> None:
+    runtime = Runtime.open("local", config=_reasoning_reserve_config(None))
+    try:
+        pid_box: list[str] = []
+        runtime.llm.client = ReasoningUsageClient(runtime, pid_box, completion_tokens=_MAX_OUTPUT_TOKENS + 1)
+        pid_box.append(runtime.process.spawn(image="base-agent:v0", goal="no reserve configured"))
+
+        result = runtime.run_process_once(pid_box[0])
+
+        assert not result["ok"]
+        assert result["resource_limit_exceeded"]
+        assert f"completion_tokens={_MAX_OUTPUT_TOKENS + 1}>{_MAX_OUTPUT_TOKENS}" in result["error"]
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("reserved", [_MAX_OUTPUT_TOKENS - 1, _MAX_TOTAL_TOKENS + 1])
+def test_reserved_completion_tokens_must_lie_between_max_tokens_and_call_total(reserved: int) -> None:
+    with pytest.raises(ValueError, match="reserved_completion_tokens"):
+        Runtime.open("local", config=_reasoning_reserve_config(reserved))

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import partial
@@ -10,8 +10,11 @@ from hashlib import sha256
 from itertools import islice
 import json
 from collections import defaultdict
+import logging
 import os
+import re
 import threading
+import time
 from typing import TYPE_CHECKING, Any
 
 from agent_libos.api.interactive_coding import (
@@ -30,6 +33,7 @@ from .errors import SubmissionNotStarted, WorkbenchInputError
 from .history import Command, History, HistoryPage, Turn
 from .operations import ProjectOperations
 from .presentation import TuiPresentation, request_prompt
+from .product import DEFAULT_PRODUCT, TurnFinished, TurnInput, WorkbenchProduct
 from .tool_feedback import ToolFeedback
 from .turn_evidence import TurnEvidence
 from .turn_context import add_attachments, add_history, user_flow
@@ -38,21 +42,115 @@ from .workspace import Attachment, FileChoices, Snapshot, capture_snapshot, reso
 if TYPE_CHECKING:
     from agent_libos import Runtime
 
+_LOG = logging.getLogger(__name__)
 _TERMINAL = {ProcessStatus.EXITED, ProcessStatus.FAILED, ProcessStatus.KILLED}
+_FAILED_CALL_STATUSES = {"failed", "error", "cancelled", "timeout"}
+_STOP_REASONS = {
+    "turn_llm_budget": "Stopped: this turn reached its model-call limit · send a new message to continue",
+    "turn_tool_budget": "Stopped: this turn reached its tool-call limit · send a new message to continue",
+    "input_unavailable": "Stopped: this question was not kept after the restart · send it again",
+    "image_updated": "Stopped: the assistant was updated · your next message starts a new conversation",
+}
+# Why the workbench closes a turn it must not continue (the process status message).
+_CLOSED = {
+    "input_unavailable": "Unretained turn input was released when the Runtime reopened",
+    "image_updated": "The workbench product's coding image was updated",
+}
+_PATCH_PATH = re.compile(r"^\+\+\+ b/(.+)$", re.MULTILINE)
 _UNAVAILABLE = {"unknown", "unavailable", "not_started"}
 _AWAITING = "awaiting_input"
 _FINISHED = {s.value for s in _TERMINAL} | _UNAVAILABLE | {_AWAITING}
+
+
+def _call_tokens(usage: dict[str, Any]) -> dict[str, int]:
+    """Token counts of one provider usage record (Chat and Responses field names).
+
+    Stored call usage is normalized: cache hits are ``cache_read_tokens``.
+    Raw provider spellings are accepted too.
+    """
+    prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+    cached = next((usage[key] for key in ("cache_read_tokens", "cached_tokens", "prompt_cache_hit_tokens")
+                   if isinstance(usage.get(key), int)), None)
+    if cached is None and isinstance(details, dict):
+        cached = details.get("cached_tokens")
+    return {"prompt_tokens": prompt, "completion_tokens": completion,
+            "total_tokens": int(usage.get("total_tokens") or prompt + completion), "cached_tokens": int(cached or 0)}
 
 
 def _fingerprint(*fields: str) -> str:
     return sha256(json.dumps(fields, ensure_ascii=True).encode("ascii")).hexdigest()
 
 
+class _UsageFold:
+    """Provider-reported usage of one PID's model calls, folded in as calls are recorded.
+
+    A call is recorded when it completes but stamped with its start time, so its
+    record can land below newer ones.  Calls run only inside a scheduler
+    quantum: a record that arrives later cannot be stamped before the last time
+    the process was seen outside the quantum it is running now.
+    """
+
+    def __init__(self, first_read_limit: int) -> None:
+        self.totals = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0}
+        self._first_read_limit = first_read_limit
+        self._floor = ""  # Every call stamped before it is counted.
+        self._recent: dict[str, str] = {}  # Counted calls stamped at or after the floor.
+        self._seen: tuple[str, int, int, bool] | None = None  # time, revision, execution generation, running
+
+    def update(self, process: Any, observed_at: str, query: Callable[..., Mapping[str, Any]]) -> dict[str, int]:
+        """Fold in the calls recorded since the last update; ``observed_at`` precedes the process read."""
+        running = process.status == ProcessStatus.RUNNING
+        seen = self._seen
+        if seen is not None and not (running or seen[3]) and seen[1] == process.revision:
+            return dict(self.totals)  # Idle throughout: no quantum ran, so no call was recorded.
+        for record in self._new_records(query):
+            self._recent[record.call_id] = record.created_at
+            usage = record.usage if isinstance(record.usage, dict) else {}
+            if record.error or record.status in _FAILED_CALL_STATUSES or not usage:
+                continue
+            self.totals["calls"] += 1
+            for key, value in _call_tokens(usage).items():
+                self.totals[key] += value
+        if not running:
+            self._floor = max(self._floor, observed_at)
+        elif seen is not None and (not seen[3] or seen[2] != process.execution_generation):
+            self._floor = max(self._floor, seen[0])  # The running quantum started after the last observation.
+        self._recent = {key: at for key, at in self._recent.items() if at >= self._floor}
+        self._seen = (observed_at, process.revision, process.execution_generation, running)
+        return dict(self.totals)
+
+    def _new_records(self, query: Callable[..., Mapping[str, Any]]) -> list[Any]:
+        fresh: list[Any] = []
+        cursor, limit, read = None, 1, 0
+        while True:
+            page = query(before=cursor, limit=limit)
+            for record in page["records"]:
+                if record.created_at < self._floor:
+                    return fresh
+                read += 1
+                if record.call_id not in self._recent:
+                    fresh.append(record)
+                if not self._floor and read >= self._first_read_limit:
+                    self._floor = record.created_at  # Like a bounded listing, count the newest calls only.
+                    return fresh
+            cursor = page.get("next_cursor")
+            if cursor is None:
+                return fresh
+            limit = min(limit * 2, 128)
+
+
 class Workbench:
     """Synchronous interface for UI workers; only admitted turns own model execution."""
 
-    def __init__(self, runtime: Runtime, history: History) -> None:
+    def __init__(self, runtime: Runtime, history: History, *, product: WorkbenchProduct | None = None) -> None:
         self.config = runtime.config
+        self.product = product or DEFAULT_PRODUCT
+        self._runtime = runtime
+        self._list_llm_calls = runtime.store.list_llm_calls
+        self._query_llm_calls = runtime.store.query_llm_calls
+        self._get_object = runtime.uow.objects.get_object
         self._processes = runtime.process
         self._messages = runtime.messages
         self._human = runtime.human
@@ -81,7 +179,7 @@ class Workbench:
         self._git_diff = partial(workspace_diff, runtime)
         self.history = history
         self.presentation = TuiPresentation(runtime)
-        self.operations = ProjectOperations(runtime, history, self.presentation)
+        self.operations = ProjectOperations(runtime, history, self.presentation, product=self.product)
         self._guard = threading.RLock()
         self._page_cursors: dict[str, list[tuple[str, str] | None]] = {}
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tui-turn")
@@ -97,21 +195,45 @@ class Workbench:
         self._cards: dict[str, dict[str, Any]] = {}
         self._display_session: dict[str, str] = {}
         self._detail_releases: dict[str, str] = {}
+        # Per-turn model/tool use is measured against the shared process
+        # counters at the turn's first quantum; follow-up turns reuse a PID.
+        self._turn_start_usage: dict[str, tuple[int, int]] = {}
+        self._auto_retries: dict[str, int] = {}
+        # Wakes a turn worker sleeping through an automatic-retry backoff.
+        self._retry_wakeups: dict[str, threading.Event] = {}
+        # Status-bar usage per PID, read outside the workbench lock.
+        self._usage_lock = threading.Lock()
+        self._usage_folds: dict[str, _UsageFold] = {}
         self._feedback = ToolFeedback(runtime, history, self._snapshot_tool_display,
                                       turn_for=self._feedback_turn, turn_end=self._evidence.turn_end)
         resumable = self._reconcile()
         self._session = history.active_session() or history.new_session(runtime.config.llm.default_profile_id)
 
         if self.operations.trusted:
+            self._product_call(self.product.trusted, runtime)
             for turn_id in resumable:
                 self._schedule(turn_id)
+
+    def _product_call(self, hook, *args: Any) -> Any:
+        """Run a Host product hook; a product defect must not break the workbench."""
+        try:
+            return hook(*args)
+        except Exception:
+            _LOG.exception("workbench product hook %s failed", getattr(hook, "__name__", hook))
+            return None
 
     def _turn_binding(self, pid: str) -> tuple[str, str] | None:
         manifest = self._manifests.get_for_process(pid)
         if (manifest is not None and self.operations.owns_turn(manifest)
-                and is_coding_image(manifest.image_id, self.config.runtime.coding_image_id)):
+                and (is_coding_image(manifest.image_id, self.config.runtime.coding_image_id)
+                     or self._earlier_image(manifest.image_id))):
             return manifest.metadata.get("tui_session"), manifest.metadata.get("tui_turn")
         return None
+
+    def _earlier_image(self, image_id: str) -> bool:
+        """An earlier version of the product's coding image: readable, never continued."""
+        return (not is_coding_image(image_id, self.config.runtime.coding_image_id)
+                and self._product_call(self.product.owns_image, image_id) is True)
 
     def _owns_turn(self, turn: Turn, pid: str) -> bool:
         binding = self._turn_binding(pid)
@@ -178,8 +300,8 @@ class Workbench:
                 if not self._confirm_admission(turn, pid):
                     return self._hold_incomplete_turn(turn, pid)
                 refs = self.history.refs(turn.id)
-            if self.operations.trusted and ("admitted", turn.id) in refs:
-                self._resume_admitted_turn(pid, refs)
+            if (closed := self._recover_admitted(turn, pid, refs)) is not None:
+                return closed
             process = self._processes.get(pid)
             if turn.status == _AWAITING and any(kind == "handoff_wait" for kind, _ in refs):
                 return _AWAITING
@@ -193,6 +315,37 @@ class Workbench:
         if status not in _FINISHED and ("admitted", turn.id) not in self.history.refs(turn.id):
             return self._hold_incomplete_turn(turn, pid)
         return status
+
+    def _recover_admitted(self, turn: Turn, pid: str, refs: list[tuple[str, str]]) -> str | None:
+        """Resume an interrupted admission, or close a turn this workbench must not continue."""
+        if not self.operations.trusted or ("admitted", turn.id) not in refs:
+            return None
+        if (reason := self._stale_reason(turn, pid)) is not None:
+            return self._close_turn(turn, pid, reason)
+        self._resume_admitted_turn(pid, refs)
+        return None
+
+    def _stale_reason(self, turn: Turn, pid: str) -> str | None:
+        process = self._processes.get(pid)
+        if process.status in _TERMINAL:
+            return None
+        if self._earlier_image(process.image_id):
+            # The process runs without this image's contract. Its last turn says so.
+            latest = self.history.boundary_turn(turn.session_id, latest=True, skip_not_started=True)
+            return None if latest and latest.id != turn.id and latest.pid == pid else "image_updated"
+        if turn.status in _FINISHED or self.config.llm.persist_full_io or turn.id in self._live_turns:
+            return None
+        # A Runtime reopen releases the unretained goal and the messages its model
+        # had received. Continuing would answer without the user's question.
+        return "input_unavailable" if process.goal_oid and self._get_object(process.goal_oid) is None else None
+
+    def _close_turn(self, turn: Turn, pid: str, reason: str) -> str:
+        self.history.add_ref(turn.id, "stop_reason", reason)
+        cancel_coding_tree(self._processes, pid, _CLOSED[reason])
+        self._audit.record(actor="tui.host", action="tui.turn.closed", target=f"process:{pid}",
+                           decision={"reason": reason, "turn": turn.id})
+        self._finish_turn(turn)
+        return self._processes.get(pid).status.value
 
     def _hold_incomplete_turn(self, turn: Turn, pid: str) -> str:
         # Older workbenches published ordinary roots before admitting the input.
@@ -223,6 +376,7 @@ class Workbench:
             newly_trusted = enabled and not self.operations.trusted
             self.operations.set_trusted(enabled)
             if newly_trusted:
+                self._product_call(self.product.trusted, self._runtime)
                 for turn_id in self._reconcile():
                     self._schedule(turn_id)
             elif not enabled:
@@ -416,6 +570,7 @@ class Workbench:
             if restart_from:
                 cancel_coding_tree(self._processes, restart_from, "Explicit interactive restart")
             self.history.add_ref(turn.id, "admitted", turn.id)
+            self._turn_input(turn, "message", text)
             if pause_generation is not None:
                 self._processes.resume(pid, expected_state_generation=pause_generation)
             self._schedule(turn.id)
@@ -484,7 +639,9 @@ class Workbench:
             self._messages.ack(pid, [message.message_id])
         self.history.add_ref(turn.id, "user", message.message_id)
         self.history.add_ref(turn.id, "input_at", message.created_at)
-        self.history.add_ref(turn.id, "admitted", turn.id)
+        if ("admitted", turn.id) not in refs:
+            self.history.add_ref(turn.id, "admitted", turn.id)
+            self._turn_input(turn, "message", message.body)
         self.history.finish(turn.id, self._processes.get(pid).status.value)
         return True
 
@@ -557,7 +714,14 @@ class Workbench:
                 self.history.add_ref(turn.id, "not_delivered", receipt)
                 raise SubmissionNotStarted(WorkbenchInputError("The turn ended before this message was delivered."))
             raise
+        self._turn_input(turn, "message", text)
         self._schedule(turn.id)
+
+    def _turn_input(self, turn: Turn, kind: str, text: str, *, prompt: str | None = None) -> None:
+        """Tell the product about delivered input now: an unretained copy may not outlive the Runtime."""
+        self._product_call(self.product.on_turn_input, TurnInput(
+            session_id=turn.session_id, turn_id=turn.id, kind=kind, text=text, submitted_at=utc_now(), prompt=prompt,
+        ))
 
     @staticmethod
     def _attachment_id(receipt: str, file: Attachment) -> str:
@@ -653,6 +817,7 @@ class Workbench:
             return
         if turn_id in self._scheduled:
             self._wake_requested.add(turn_id)
+            self._wake_retry(turn_id)
             return
         self._notes.pop(turn_id, None)
         self._scheduled[turn_id] = InteractiveModelCalls()
@@ -661,6 +826,10 @@ class Workbench:
         except BaseException:
             del self._scheduled[turn_id]
             raise
+
+    def _wake_retry(self, turn_id: str) -> None:
+        if wake := self._retry_wakeups.get(turn_id):
+            wake.set()
 
     def _drive(self, turn_id: str) -> None:
         try:
@@ -679,14 +848,21 @@ class Workbench:
                     self._notes[turn.id] = "Quantum budget reached"
                     break
                 process = self._processes.get(turn.pid)
+                start = self._turn_start_usage.setdefault(
+                    turn.id, (process.resource_usage.llm_calls, process.resource_usage.tool_calls))
+                if self._turn_limit_reached(turn, process, start):
+                    break
                 human = self.config.runtime.default_human
                 with (calls.attached(), self._human_run(human=human),
-                      interactive_coding(process, self.config.runtime.coding_image_id, human, "tui", self._guard)):
+                      interactive_coding(process, self.config.runtime.coding_image_id, human, "tui", self._guard,
+                                         host_context=partial(self._host_context, turn.id, turn.pid, start))):
                     batch = self._advance(
                         max_quanta=1, pids=partial(self._scope, turn.pid),
                         cancel_inflight_on_budget_exhaustion=False,
                     )
                 if not batch:
+                    if self._auto_retry(turn, calls):
+                        continue
                     with self._guard:
                         self._finish_turn(turn)
                         if self.history.get_turn(turn.id).status not in _FINISHED:
@@ -702,6 +878,173 @@ class Workbench:
                     self._wake_requested.discard(turn_id)
                     if self.history.get_turn(turn_id).status not in _FINISHED:
                         self._schedule(turn_id)
+
+    def _turn_limits(self) -> tuple[int | None, int | None]:
+        gui = self.config.gui
+        return getattr(gui, "tui_turn_llm_call_budget", None), getattr(gui, "tui_turn_tool_budget", None)
+
+    @staticmethod
+    def _hard_limit(soft: int) -> int:
+        return soft + max(4, soft // 4)
+
+    def _host_context(self, turn_id: str, pid: str, start: tuple[int, int]) -> str | None:
+        """Trusted Host state appended to each model call of an attached turn."""
+        parts = []
+        context = self._product_call(self.product.turn_context)
+        if isinstance(context, str) and context.strip():
+            parts.append(context.strip())
+        llm_limit, tool_limit = self._turn_limits()
+        try:
+            usage = self._processes.get(pid).resource_usage
+        except LibOSError:
+            usage = None
+        if usage is not None:
+            used_llm, used_tools = usage.llm_calls - start[0], usage.tool_calls - start[1]
+            if (llm_limit is not None and used_llm >= llm_limit) or (tool_limit is not None and used_tools >= tool_limit):
+                parts.append(
+                    f"Turn budget notice: this turn has used {used_llm} model calls and {used_tools} tool calls, "
+                    "which reaches its limit. Stop investigating now. Report what you found, what is still "
+                    "uncertain and the next check the user can run, using human_output, then wait for the "
+                    "user's next message. The Host stops the turn if it continues."
+                )
+        return "\n\n".join(parts) or None
+
+    def _turn_limit_reached(self, turn: Turn, process, start: tuple[int, int]) -> bool:
+        llm_limit, tool_limit = self._turn_limits()
+        usage = process.resource_usage
+        reason = None
+        if llm_limit is not None and usage.llm_calls - start[0] >= self._hard_limit(llm_limit):
+            reason = "turn_llm_budget"
+        elif tool_limit is not None and usage.tool_calls - start[1] >= self._hard_limit(tool_limit):
+            reason = "turn_tool_budget"
+        if reason is None or process.status in _TERMINAL:
+            return False
+        with self._guard:
+            self.history.add_ref(turn.id, "stop_reason", reason)
+            cancel_coding_tree(self._processes, turn.pid, f"Terminal workbench {reason.replace('_', ' ')} reached")
+            self._audit.record(actor="tui.host", action="tui.turn.limit", target=f"process:{turn.pid}",
+                               decision={"reason": reason, "turn": turn.id})
+            self._finish_turn(turn)
+        return True
+
+    def failure_hint(self, pid: str) -> Any | None:
+        """Classify the newest failed model call of a turn root, if any."""
+        try:
+            from agent_libos.llm.failure_hints import failure_hint_for_call_record
+        except ImportError:  # pragma: no cover - optional during staged upgrades
+            return None
+        try:
+            records = self._list_llm_calls(pid=pid, limit=1)
+        except (LibOSError, ValueError):
+            return None
+        if not records:
+            return None
+        record = records[-1]
+        if not record.error and record.status not in _FAILED_CALL_STATUSES:
+            return None
+        try:
+            return failure_hint_for_call_record(record)
+        except Exception:
+            _LOG.exception("cannot classify model failure")
+            return None
+
+    def _auto_retry(self, turn: Turn, calls: InteractiveModelCalls) -> bool:
+        """Resume a transiently failed model request after a bounded, interruptible backoff."""
+        limit = getattr(self.config.gui, "tui_model_auto_retries", 0) or 0
+        backoff = tuple(getattr(self.config.gui, "tui_model_retry_backoff_s", ()) or ())
+        done = self._auto_retries.get(turn.id, 0)
+        if self._closing or calls.detached or done >= limit or not turn.pid:
+            return False
+        process = self._processes.get(turn.pid)
+        if not self._can_retry_model(process):
+            return False
+        hint = self.failure_hint(turn.pid)
+        if hint is not None and not getattr(hint, "retryable", True):
+            return False
+        delay = float(backoff[min(done, len(backoff) - 1)]) if backoff else 0.0
+        self._auto_retries[turn.id] = done + 1
+        category = getattr(hint, "category", None) or "transient error"
+        wake = self._retry_wakeups[turn.id] = threading.Event()
+        self._notes[turn.id] = (f"Model request failed ({category}) · retrying automatically "
+                                f"in {delay:.0f}s ({done + 1}/{limit})")
+        try:
+            resumed = self._await_backoff(turn.pid, calls, wake, time.monotonic() + delay)
+        finally:
+            self._retry_wakeups.pop(turn.id, None)
+        if resumed is None:
+            with self._guard:
+                resumed = not (self._closing or calls.detached) and self._retry_model(turn.pid)
+        elif resumed:
+            self._auto_retries[turn.id] = done  # A /retry during the backoff is not an automatic attempt.
+        self._notes.pop(turn.id, None)
+        return bool(resumed)
+
+    def _await_backoff(self, pid: str, calls: InteractiveModelCalls, wake: threading.Event,
+                       deadline: float) -> bool | None:
+        """Sleep through a backoff: None when it ran out, True after a /retry, False when stopped or closing."""
+        while not (self._closing or calls.detached):
+            status = self._processes.get(pid).status
+            if status != ProcessStatus.PAUSED:
+                return status not in _TERMINAL
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            wake.wait(remaining)
+            wake.clear()
+        return False
+
+    def _reported_usage(self, pid: str, since: str | None = None, until: str | None = None) -> dict[str, Any]:
+        """Provider-reported usage of a turn root's model calls (failed reservations excluded)."""
+        totals: dict[str, Any] = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+                                  "cached_tokens": 0}
+        model = None
+        try:
+            records = self._list_llm_calls(pid=pid, limit=self.config.llm.call_record_hard_limit)
+        except (LibOSError, ValueError):
+            return totals
+        for record in records:
+            if (since and record.created_at < since) or (until and record.created_at > until):
+                continue
+            usage = record.usage if isinstance(record.usage, dict) else {}
+            if record.error or record.status in _FAILED_CALL_STATUSES or not usage:
+                continue
+            totals["calls"] += 1
+            for key, value in _call_tokens(usage).items():
+                totals[key] += value
+            model = record.model or model
+        if model:
+            totals["model"] = model
+        return totals
+
+    def _turn_finished_record(self, turn: Turn, status: str, sealed_at: str | None) -> TurnFinished:
+        user_text = "\n\n".join(message.body for message in self._inputs(turn) if isinstance(message.body, str))
+        refs = self._refs(turn)
+        outputs = []
+        views = sorted(self._turn_views(turn, turn.pid, refs, outputs_only=True),
+                       key=lambda view: (view["created_at"], view["request_id"]))  # Sealed refs list newest first.
+        for view in views:
+            message = view["payload"].get("message")
+            if view["payload"].get("type") == "output" and view["status"] == "delivered" and isinstance(message, str):
+                outputs.append(message)
+        usage = self._reported_usage(turn.pid, turn.created_at, sealed_at)
+        patch = self.history.load_patch(turn.id)
+        paths = sorted(set(_PATCH_PATH.findall(patch[0]))) if patch and isinstance(patch[0], str) else []
+        profile = self.config.llm.profiles.get(turn.profile_id)
+        return TurnFinished(
+            session_id=turn.session_id, turn_id=turn.id, status=status, profile_id=turn.profile_id,
+            model=usage.pop("model", None) or (profile.model if profile else None), user_text=user_text,
+            outputs=outputs, started_at=turn.created_at, finished_at=sealed_at, usage=usage, patch_paths=paths,
+        )
+
+    def _notify_turn_finished(self, turn: Turn, status: str, sealed_at: str | None) -> None:
+        if type(self.product).on_turn_finished is WorkbenchProduct.on_turn_finished:
+            return
+        try:
+            record = self._turn_finished_record(self.history.get_turn(turn.id) or turn, status, sealed_at)
+        except Exception:
+            _LOG.exception("cannot collect finished turn evidence for the product")
+            return
+        self._product_call(self.product.on_turn_finished, record)
 
     def _finish_turn(self, turn: Turn) -> None:
         if not turn.pid or self.history.get_turn(turn.id).status in _FINISHED:
@@ -721,6 +1064,9 @@ class Workbench:
         refs.extend(self._evidence.freeze(turn, self._scope(turn.pid), through=dict(refs)["sealed_at"]))
         self.history.seal_turn(turn.id, status, refs)
         self._baseline.pop(turn.id, None)
+        self._turn_start_usage.pop(turn.id, None)
+        self._auto_retries.pop(turn.id, None)
+        self._notify_turn_finished(turn, status, dict(refs).get("sealed_at"))
 
     def stop(self, expected_turn_id: str | None = None) -> None:
         with self._guard:
@@ -729,6 +1075,7 @@ class Workbench:
                 cancel_coding_tree(self._processes, current.pid, "Stopped from terminal workbench")
                 if calls := self._scheduled.get(current.id):
                     calls.interrupt()
+                self._wake_retry(current.id)
                 self._finish_turn(current)
 
     def retry(self) -> None:
@@ -737,6 +1084,7 @@ class Workbench:
             turn = self._current_turn(self._session.id)
             if not (turn and turn.pid and self._owns_turn(turn, turn.pid) and self._retry_model(turn.pid)):
                 raise WorkbenchInputError("No interrupted model request to retry")
+            self._notes.pop(turn.id, None)  # An automatic-retry countdown no longer applies.
             self._schedule(turn.id)
 
     def begin_close(self) -> None:
@@ -745,6 +1093,8 @@ class Workbench:
             self._closing = True
             for calls in self._scheduled.values():
                 calls.interrupt()
+            for wake in list(self._retry_wakeups.values()):
+                wake.set()
 
     def close(self) -> None:
         self.begin_close()
@@ -868,9 +1218,17 @@ class Workbench:
             command = next((c for c in pending if c.request_id == view["request_id"]), None)
             turn = self._current_turn(self._session.id)
             if turn and view["pid"] in self._scope(turn.pid):
+                self._record_answer(turn, view, choice, answer)
                 self._schedule(turn.id)
         if command:
             self.operations.resume_command(command.id)
+
+    def _record_answer(self, turn: Turn, view: dict[str, Any], choice: str, answer: str) -> None:
+        """Products keep the model's clarifying question with the user's reply, in order."""
+        question = view["payload"].get("question")
+        if view["payload"].get("type") == "question" and isinstance(question, str):
+            replied = choice == "answer"
+            self._turn_input(turn, "answer" if replied else "decline", answer if replied else "", prompt=question)
 
     def tool_detail(self, operation_id: str) -> str:
         with self._guard:
@@ -979,6 +1337,10 @@ class Workbench:
             status = turn.status
         if turn.status == "killed" and budget_stopped(p):
             status = budget_summary(p)
+        elif stop := next((_STOP_REASONS[r] for r in refs.get("stop_reason", []) if r in _STOP_REASONS), None):
+            status = stop
+        elif turn.status == ProcessStatus.FAILED.value and (hint := self.failure_hint(turn.pid)) is not None:
+            status = f"failed · {getattr(hint, 'category', 'unknown')}"
         item(f"state:{turn.id}", "status", f"Turn {number} · {status}", refs.get("sealed_at", [p.updated_at])[0])
 
     def _title(self, session_id: str) -> str | None:
@@ -1104,6 +1466,12 @@ class Workbench:
         process = self._processes.get(last.pid)
         if last.status not in _FINISHED:
             if trusted and self._can_retry_model(process):
+                if note := self._notes.get(last.id):
+                    return note
+                hint = self.failure_hint(last.pid)
+                category = getattr(hint, "category", None)
+                if category and category != "unknown":
+                    return f"{MODEL_RETRY_NOTICE} ({category})"
                 return MODEL_RETRY_NOTICE
             return self._notes.get(last.id, process.status.value)
         if budget_stopped(process):
@@ -1111,6 +1479,12 @@ class Workbench:
         if last.status == _AWAITING and not self._parked_pid(last):
             return "Input wait changed · /restart <new task>"
         return last.status
+
+    def _missing_key_env(self, profile_id: str, key_env: str) -> str | None:
+        """The API-key variable a profile still needs; Host-injected clients need none."""
+        if os.environ.get(key_env, "").strip() or self._profiles.has_host_client(profile_id):
+            return None
+        return key_env
 
     def snapshot(self) -> dict[str, Any]:
         with self._guard:
@@ -1123,7 +1497,7 @@ class Workbench:
             items, cards = self._page_items(page, turns, last) if trusted else ([], [])
             models = [
                 {"id": key, "label": f"{key} · {profile.model}" if profile.model else key,
-                 "missing_env": profile.api_key_env if not os.environ.get(profile.api_key_env, "").strip() else None}
+                 "missing_env": self._missing_key_env(key, profile.api_key_env)}
                 for key, profile in sorted(self.config.llm.profiles.items())
             ]
             status = self._status(last, trusted)
@@ -1131,7 +1505,7 @@ class Workbench:
             if last and last.status == "not_started":
                 started = self.history.boundary_turn(session.id, latest=True, skip_not_started=True)
             active_id = started.id if started and started.pid and started.status not in _FINISHED else None
-            return {
+            state = {
                 "project": str(self.history.workspace), "trusted": trusted,
                 "session_id": session.id, "model": session.profile_id, "models": models,
                 "status": status, "has_history": bool(page.entries), "has_older": page.has_older,
@@ -1143,5 +1517,41 @@ class Workbench:
                           for i, turn in enumerate(turns, page.preceding_turns + 1)],
                 "title": self._title(session.id) if trusted else None,
                 "usage": self._usage(last) if trusted else None,
+                "usage_reported": None,
+                "failure_hint": self._failure_view(last) if trusted else None,
                 "theme": self.history.theme,
             }
+        if trusted:
+            state["usage_reported"] = self._usage_reported(last)  # Outside the lock that turn workers take.
+        return state
+
+    def _usage_reported(self, turn: Turn | None) -> dict[str, int] | None:
+        """Provider-reported usage of the latest turn's root; each poll reads only newly recorded calls."""
+        if not turn or not turn.pid or turn.status in _UNAVAILABLE:
+            return None
+        with self._usage_lock:
+            fold = self._usage_folds.get(turn.pid)
+            if fold is None:
+                fold = self._usage_folds[turn.pid] = _UsageFold(self.config.llm.call_record_hard_limit)
+            try:
+                observed_at = utc_now()  # Before the process read: a later call starts after it.
+                process = self._processes.get(turn.pid)
+                return fold.update(process, observed_at, partial(self._query_llm_calls, turn.pid))
+            except (LibOSError, ValueError):
+                return dict(fold.totals)
+
+    def _failure_view(self, turn: Turn | None) -> dict[str, Any] | None:
+        """Student-facing guidance for the latest turn's model failure, when classified."""
+        if not turn or not turn.pid or turn.status in _UNAVAILABLE:
+            return None
+        try:
+            process = self._processes.get(turn.pid)
+        except NotFound:
+            return None
+        if process.status not in {ProcessStatus.FAILED, ProcessStatus.PAUSED}:
+            return None
+        hint = self.failure_hint(turn.pid)
+        if hint is None:
+            return None
+        return {"category": getattr(hint, "category", "unknown"), "retryable": bool(getattr(hint, "retryable", False)),
+                "zh": getattr(hint, "zh", ""), "en": getattr(hint, "en", "")}

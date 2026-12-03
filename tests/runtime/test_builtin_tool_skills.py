@@ -393,7 +393,7 @@ read_process_messages|acked_message_ids,continuation,has_more,messages,omitted_c
 receive_process_messages|acked_message_ids,continuation,has_more,messages,omitted_count,ready
 glob_files|matches,cursor,incomplete,reasons
 grep_files|matches,cursor,incomplete,reasons
-read_file_lines|path,content_sha256,lines,next_line
+read_file_lines|path,content_sha256,lines,next_line,decoded_as
 edit_text_file|path,content_sha256,start_line,diff,diff_truncated
 read_text_file|bytes_read,content,content_sha256,encoding,path,truncated
 register_jit_tool|name,scope,tool_id

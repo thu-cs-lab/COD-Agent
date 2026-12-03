@@ -1,0 +1,1265 @@
+[
+  {
+    "id": "policy",
+    "title": "助手使用规则与 AI 使用报告",
+    "kind": "policy",
+    "labs": [],
+    "keywords": [
+      "使用规则",
+      "AI 使用报告",
+      "ai-usage",
+      "report",
+      "单独提交",
+      "代码框架",
+      "课程大纲",
+      "policy"
+    ],
+    "verified": true,
+    "path": "policy.md",
+    "related": []
+  },
+  {
+    "id": "ex0",
+    "title": "选做实验 0：按键计数器",
+    "kind": "lab",
+    "labs": [
+      "ex0"
+    ],
+    "keywords": [
+      "计数器",
+      "counter",
+      "trigger",
+      "按键检测",
+      "边沿检测",
+      "push_btn",
+      "reset_btn",
+      "SEG7_LUT",
+      "数码管",
+      "lab0_top",
+      "lab0_tb",
+      "选做实验"
+    ],
+    "verified": false,
+    "path": "labs/ex0.md",
+    "related": [
+      "pll-lock-reset",
+      "reset-polarity",
+      "x-propagation",
+      "latch-inferred",
+      "sim-vs-board",
+      "nstd-1-io-standard"
+    ]
+  },
+  {
+    "id": "lab1",
+    "title": "实验 1：汇编语言与监控程序",
+    "kind": "lab",
+    "labs": [
+      "lab1"
+    ],
+    "keywords": [
+      "汇编",
+      "assembly",
+      "监控程序",
+      "supervisor",
+      "kernel",
+      "term.py",
+      "QEMU",
+      "make sim",
+      "Fibonacci",
+      "斐波那契",
+      "WRITE_SERIAL",
+      "0x80400000",
+      "jr ra",
+      "A 命令",
+      "G 命令",
+      "D 命令",
+      "pyserial"
+    ],
+    "verified": false,
+    "path": "labs/lab1.md",
+    "related": [
+      "riscv-toolchain-prefix",
+      "term-port-in-use",
+      "gcc-zicsr-misa-spec",
+      "supervisor-version-mismatch"
+    ]
+  },
+  {
+    "id": "lab2",
+    "title": "实验 2：ALU、寄存器堆与控制状态机",
+    "kind": "lab",
+    "labs": [
+      "lab2"
+    ],
+    "keywords": [
+      "ALU",
+      "寄存器堆",
+      "regfile",
+      "状态机",
+      "FSM",
+      "POKE",
+      "PEEK",
+      "push_btn",
+      "dip_sw",
+      "leds",
+      "SRA",
+      "ROL",
+      "移位",
+      "边沿检测",
+      "0 号寄存器",
+      "lab2_top",
+      "lab2_tb"
+    ],
+    "verified": false,
+    "path": "labs/lab2.md",
+    "related": [
+      "pll-lock-reset",
+      "signed-shift",
+      "latch-inferred",
+      "multi-driven",
+      "x-propagation",
+      "combinational-loop-iteration-limit"
+    ]
+  },
+  {
+    "id": "lab3",
+    "title": "实验 3：Wishbone SRAM 控制器",
+    "kind": "lab",
+    "labs": [
+      "lab3"
+    ],
+    "keywords": [
+      "SRAM",
+      "sram_controller",
+      "Wishbone",
+      "sram_tester",
+      "wb_mux_2",
+      "test_done",
+      "test_error",
+      "三态门",
+      "inout",
+      "base_ram_data",
+      "be_n",
+      "随机种子",
+      "内存总线分析",
+      "lab3_top",
+      "lab3_tb"
+    ],
+    "verified": false,
+    "path": "labs/lab3.md",
+    "related": [
+      "lab3-tb-false-pass",
+      "wishbone-stuck-no-ack",
+      "sram-tristate-xz",
+      "sram-byte-word-address",
+      "icarus-unpacked-array-param",
+      "pll-lock-reset",
+      "sim-vs-board",
+      "reset-polarity"
+    ]
+  },
+  {
+    "id": "lab4",
+    "title": "实验 4：Wishbone Master 与内存串口",
+    "kind": "lab",
+    "labs": [
+      "lab4"
+    ],
+    "keywords": [
+      "Wishbone Master",
+      "lab4_master",
+      "uart_controller",
+      "wb_mux_3",
+      "串口",
+      "UART",
+      "0x10000005",
+      "0x10000000",
+      "SEL",
+      "4'b0010",
+      "回显",
+      "直连串口",
+      "115200",
+      "dip_sw",
+      "addr+4",
+      "lab4_top",
+      "lab4_tb"
+    ],
+    "verified": false,
+    "path": "labs/lab4.md",
+    "related": [
+      "lab4-tb-unmapped-addr",
+      "uart-status-byte-lane",
+      "wishbone-stuck-no-ack",
+      "sram-byte-word-address",
+      "sram-tristate-xz",
+      "reset-polarity"
+    ]
+  },
+  {
+    "id": "lab5",
+    "title": "实验 5：运行给定程序的处理器",
+    "kind": "lab",
+    "labs": [
+      "lab5"
+    ],
+    "keywords": [
+      "处理器",
+      "CPU",
+      "多周期",
+      "流水线",
+      "thinpad_top",
+      "目标程序",
+      "done!",
+      "5050",
+      "0x13BA",
+      "0x80000100",
+      "BaseRAM",
+      "BASE_RAM_INIT_FILE",
+      "tb.sv",
+      "wb_mux_3",
+      "lb",
+      "sb",
+      "beq",
+      "气泡"
+    ],
+    "verified": false,
+    "path": "labs/lab5.md",
+    "related": [
+      "base-ram-init-file",
+      "tb-uart-baud-mismatch",
+      "uart-status-byte-lane",
+      "wishbone-stuck-no-ack",
+      "sram-byte-word-address",
+      "multi-driven",
+      "branch-flush",
+      "load-use-hazard",
+      "x-propagation",
+      "sim-vs-board"
+    ]
+  },
+  {
+    "id": "lab6",
+    "title": "大实验（lab6）：五级流水线处理器运行监控程序",
+    "kind": "lab",
+    "labs": [
+      "lab6"
+    ],
+    "keywords": [
+      "五级流水线",
+      "pipeline",
+      "监控程序",
+      "supervisor",
+      "kernel.bin",
+      "term",
+      "B 扩展",
+      "0.92",
+      ".word",
+      "UTEST",
+      "show-utest",
+      "性能测试",
+      "前递",
+      "冲刷",
+      "EN_UART16550",
+      "start mark",
+      "欢迎语"
+    ],
+    "verified": false,
+    "path": "labs/lab6.md",
+    "related": [
+      "load-use-hazard",
+      "forwarding-x0",
+      "branch-flush",
+      "uart-status-byte-lane",
+      "base-ram-init-file",
+      "supervisor-version-mismatch",
+      "timing-not-met",
+      "x-propagation",
+      "ci-vs-local",
+      "riscv-toolchain-prefix"
+    ]
+  },
+  {
+    "id": "ex2",
+    "title": "大实验进阶（ex2）：中断异常、页表、uCore 与 NPU",
+    "kind": "lab",
+    "labs": [
+      "ex2"
+    ],
+    "keywords": [
+      "中断",
+      "异常",
+      "interrupt",
+      "exception",
+      "CSR",
+      "mtvec",
+      "mepc",
+      "mcause",
+      "mstatus",
+      "MPP",
+      "mtime",
+      "mtimecmp",
+      "CLINT",
+      "页表",
+      "Sv32",
+      "satp",
+      "EN_INT",
+      "EN_PAGING",
+      "uCore",
+      "NPU"
+    ],
+    "verified": false,
+    "path": "labs/ex2.md",
+    "related": [
+      "gcc-zicsr-misa-spec",
+      "supervisor-version-mismatch",
+      "term-port-in-use",
+      "base-ram-init-file",
+      "load-use-hazard",
+      "branch-flush",
+      "timing-not-met"
+    ]
+  },
+  {
+    "id": "base-ram-init-file",
+    "title": "仿真时 BaseRAM 没有装入程序（初始化文件路径与格式）",
+    "kind": "symptom",
+    "labs": [
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "BASE_RAM_INIT_FILE",
+      "EXT_RAM_INIT_FILE",
+      "Failed to open BaseRAM init file",
+      "Init Size",
+      "main.bin",
+      "kernel.bin",
+      "绝对路径",
+      "取指为 X",
+      "objcopy",
+      "初始化文件"
+    ],
+    "verified": true,
+    "path": "symptoms/base-ram-init-file.md",
+    "related": [
+      "vivado-path-issues",
+      "tb-uart-baud-mismatch",
+      "x-propagation"
+    ]
+  },
+  {
+    "id": "branch-flush",
+    "title": "分支或跳转后错误路径上的指令没有被冲刷",
+    "kind": "symptom",
+    "labs": [
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "分支",
+      "跳转",
+      "冲刷",
+      "flush",
+      "flush_o",
+      "bubble",
+      "控制冒险",
+      "beq",
+      "jal",
+      "jalr",
+      "错误路径",
+      "取指",
+      "pipeline"
+    ],
+    "verified": false,
+    "path": "symptoms/branch-flush.md",
+    "related": [
+      "load-use-hazard",
+      "forwarding-x0"
+    ]
+  },
+  {
+    "id": "ci-vs-local",
+    "title": "本地能生成比特流，GitLab CI 却失败",
+    "kind": "symptom",
+    "labs": [
+      "ex0",
+      "lab2",
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "CI",
+      "GitLab",
+      "pipeline",
+      "比特流",
+      "bitstream",
+      "artifacts",
+      "runme.log",
+      "linter.log",
+      "绝对路径",
+      "xpr",
+      "同名模块",
+      "未提交",
+      "大小写"
+    ],
+    "verified": false,
+    "path": "symptoms/ci-vs-local.md",
+    "related": [
+      "dcp-missing",
+      "vivado-path-issues",
+      "nstd-1-io-standard"
+    ]
+  },
+  {
+    "id": "combinational-loop-iteration-limit",
+    "title": "组合逻辑环路：仿真报 Iteration limit，综合报 timing loop",
+    "kind": "symptom",
+    "labs": [
+      "lab2",
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "组合环",
+      "组合逻辑回路",
+      "Iteration limit",
+      "timing loop",
+      "Synth 8-295",
+      "LUTLP-1",
+      "Combinatorial Loop",
+      "UNOPTFLAT",
+      "仿真卡住",
+      "握手"
+    ],
+    "verified": false,
+    "path": "symptoms/combinational-loop-iteration-limit.md",
+    "related": [
+      "latch-inferred",
+      "wishbone-stuck-no-ack"
+    ]
+  },
+  {
+    "id": "dcp-missing",
+    "title": "CI 报 DCP does not exist（IP 核与顶层不匹配）",
+    "kind": "symptom",
+    "labs": [
+      "ex0",
+      "lab2",
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "DCP does not exist",
+      "Runs 36-527",
+      "dcp",
+      "pll_example",
+      "IP 核",
+      "xci",
+      "顶层模块",
+      "Set as Top",
+      "isn't marked synthesis generation",
+      "CI"
+    ],
+    "verified": false,
+    "path": "symptoms/dcp-missing.md",
+    "related": [
+      "ci-vs-local",
+      "nstd-1-io-standard"
+    ]
+  },
+  {
+    "id": "forwarding-x0",
+    "title": "x0 被写入或被前递了非零值（jalr x0、ret 之后出错）",
+    "kind": "symptom",
+    "labs": [
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "x0",
+      "zero",
+      "零号寄存器",
+      "前递",
+      "forwarding",
+      "bypass",
+      "jalr",
+      "ret",
+      "jr",
+      "写使能",
+      "寄存器堆",
+      "rd"
+    ],
+    "verified": false,
+    "path": "symptoms/forwarding-x0.md",
+    "related": [
+      "load-use-hazard",
+      "branch-flush"
+    ]
+  },
+  {
+    "id": "gcc-zicsr-misa-spec",
+    "title": "新版 GCC 编译带中断/页表的监控程序报 zicsr",
+    "kind": "symptom",
+    "labs": [
+      "lab1",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "zicsr",
+      "misa-spec",
+      "extension zicsr required",
+      "unrecognized opcode",
+      "csrw",
+      "EN_INT",
+      "EN_PAGING",
+      "GCC 12",
+      "binutils",
+      "kernel 编译失败"
+    ],
+    "verified": true,
+    "path": "symptoms/gcc-zicsr-misa-spec.md",
+    "related": [
+      "riscv-toolchain-prefix",
+      "supervisor-version-mismatch"
+    ]
+  },
+  {
+    "id": "icarus-unpacked-array-param",
+    "title": "Icarus 无法编译 lab3（lfsr_prng.sv 的非压缩数组参数）",
+    "kind": "symptom",
+    "labs": [
+      "lab3"
+    ],
+    "keywords": [
+      "Icarus",
+      "iverilog",
+      "lfsr_prng",
+      "unpacked array parameters",
+      "sorry",
+      "Verilator",
+      "XSim",
+      "开源仿真器",
+      "编译失败"
+    ],
+    "verified": true,
+    "path": "symptoms/icarus-unpacked-array-param.md",
+    "related": [
+      "lab3-tb-false-pass",
+      "pll-lock-reset"
+    ]
+  },
+  {
+    "id": "lab3-tb-false-pass",
+    "title": "lab3 模板 tb 结束得太早又不检查结果，看起来“没有报错”",
+    "kind": "symptom",
+    "labs": [
+      "lab3"
+    ],
+    "keywords": [
+      "lab3_tb",
+      "sram_tester",
+      "test_done",
+      "test_error",
+      "leds",
+      "TEST_ROUNDS",
+      "11.2us",
+      "假通过",
+      "finish",
+      "仿真时长",
+      "随机种子"
+    ],
+    "verified": true,
+    "path": "symptoms/lab3-tb-false-pass.md",
+    "related": [
+      "wishbone-stuck-no-ack",
+      "pll-lock-reset",
+      "icarus-unpacked-array-param"
+    ]
+  },
+  {
+    "id": "lab4-tb-unmapped-addr",
+    "title": "lab4 模板 tb 的起始地址不在地址映射内，正确的 Master 也会卡住",
+    "kind": "symptom",
+    "labs": [
+      "lab4"
+    ],
+    "keywords": [
+      "lab4_tb",
+      "dip_sw",
+      "32'h2",
+      "地址映射",
+      "wb_mux_3",
+      "select_error",
+      "wbm_err_o",
+      "ERR",
+      "无 ACK",
+      "仿真卡住",
+      "只发两个字节"
+    ],
+    "verified": true,
+    "path": "symptoms/lab4-tb-unmapped-addr.md",
+    "related": [
+      "wishbone-stuck-no-ack",
+      "uart-status-byte-lane",
+      "sram-byte-word-address"
+    ]
+  },
+  {
+    "id": "latch-inferred",
+    "title": "组合逻辑推断出锁存器（latch）",
+    "kind": "symptom",
+    "labs": [
+      "ex0",
+      "lab2",
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "latch",
+      "锁存器",
+      "inferring latch",
+      "Synth 8-327",
+      "always_comb",
+      "did not result in combinatorial logic",
+      "Warning-LATCH",
+      "不完整赋值",
+      "case default"
+    ],
+    "verified": false,
+    "path": "symptoms/latch-inferred.md",
+    "related": [
+      "sim-vs-board",
+      "multi-driven",
+      "combinational-loop-iteration-limit"
+    ]
+  },
+  {
+    "id": "load-use-hazard",
+    "title": "流水线中紧跟在 load 之后使用其结果（load-use 冒险）",
+    "kind": "symptom",
+    "labs": [
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "load-use",
+      "数据冒险",
+      "冒险",
+      "暂停",
+      "stall",
+      "bubble",
+      "气泡",
+      "前递",
+      "forwarding",
+      "lw",
+      "lb",
+      "流水线",
+      "stall_o",
+      "bubble_i"
+    ],
+    "verified": false,
+    "path": "symptoms/load-use-hazard.md",
+    "related": [
+      "forwarding-x0",
+      "branch-flush"
+    ]
+  },
+  {
+    "id": "multi-driven",
+    "title": "同一信号被多处驱动（multi-driven net）",
+    "kind": "symptom",
+    "labs": [
+      "ex0",
+      "lab2",
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "multi-driven",
+      "Multiple Driven Net",
+      "多驱动",
+      "VRFC 10-3818",
+      "VRFC 10-2921",
+      "Synth 8-3352",
+      "MDRV-1",
+      "async_transmitter",
+      "txd",
+      "仿真 X"
+    ],
+    "verified": false,
+    "path": "symptoms/multi-driven.md",
+    "related": [
+      "sram-tristate-xz",
+      "x-propagation",
+      "latch-inferred"
+    ]
+  },
+  {
+    "id": "nstd-1-io-standard",
+    "title": "生成比特流报 NSTD-1/UCIO-1（顶层端口与约束对不上）",
+    "kind": "symptom",
+    "labs": [
+      "ex0",
+      "lab2",
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "NSTD-1",
+      "UCIO-1",
+      "Unspecified I/O Standard",
+      "Unconstrained Logical Port",
+      "Common 17-55",
+      "set_property",
+      "xdc",
+      "约束",
+      "顶层端口",
+      "Set as Top",
+      "语法错误"
+    ],
+    "verified": false,
+    "path": "symptoms/nstd-1-io-standard.md",
+    "related": [
+      "dcp-missing",
+      "ci-vs-local"
+    ]
+  },
+  {
+    "id": "pll-lock-reset",
+    "title": "PLL 锁定前的激励被复位吞掉（前约 2 µs）",
+    "kind": "symptom",
+    "labs": [
+      "ex0",
+      "lab2",
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6"
+    ],
+    "keywords": [
+      "PLL",
+      "locked",
+      "pll_example",
+      "clock_gen",
+      "reset_of_clk10M",
+      "clk_10M",
+      "复位",
+      "第一次赋值",
+      "2000ns",
+      "按键丢失"
+    ],
+    "verified": true,
+    "path": "symptoms/pll-lock-reset.md",
+    "related": [
+      "reset-polarity",
+      "x-propagation",
+      "lab3-tb-false-pass"
+    ]
+  },
+  {
+    "id": "reset-polarity",
+    "title": "复位极性或复位来源用错（高有效/低有效混淆）",
+    "kind": "symptom",
+    "labs": [
+      "ex0",
+      "lab2",
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "复位",
+      "reset",
+      "极性",
+      "高有效",
+      "低有效",
+      "reset_btn",
+      "reset_of_clk10M",
+      "rst_i",
+      "sys_rst",
+      "negedge",
+      "按钮极性",
+      "ce_n",
+      "一直处于复位"
+    ],
+    "verified": false,
+    "path": "symptoms/reset-polarity.md",
+    "related": [
+      "pll-lock-reset",
+      "x-propagation",
+      "sram-tristate-xz"
+    ]
+  },
+  {
+    "id": "riscv-toolchain-prefix",
+    "title": "找不到 RISC-V 工具链（前缀不同、PATH 或架构不对）",
+    "kind": "symptom",
+    "labs": [
+      "lab1",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "GCCPREFIX",
+      "riscv64-unknown-elf",
+      "riscv64-elf",
+      "工具链",
+      "toolchain",
+      "not found",
+      "Couldn't run",
+      "PATH",
+      "term.py",
+      "ELF not found",
+      "libpixman",
+      "架构不匹配"
+    ],
+    "verified": true,
+    "path": "symptoms/riscv-toolchain-prefix.md",
+    "related": [
+      "gcc-zicsr-misa-spec",
+      "term-port-in-use"
+    ]
+  },
+  {
+    "id": "signed-shift",
+    "title": "算术右移变成了逻辑右移（有符号与无符号）",
+    "kind": "symptom",
+    "labs": [
+      "lab2",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "算术右移",
+      "arithmetic shift",
+      "SRA",
+      "SRAI",
+      "signed",
+      "$signed",
+      "有符号",
+      "无符号",
+      "符号扩展",
+      "移位量",
+      "ALU"
+    ],
+    "verified": false,
+    "path": "symptoms/signed-shift.md",
+    "related": [
+      "x-propagation"
+    ]
+  },
+  {
+    "id": "sim-vs-board",
+    "title": "仿真正确，上板或评测结果不一致",
+    "kind": "symptom",
+    "labs": [
+      "ex0",
+      "lab2",
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "上板",
+      "仿真正确",
+      "评测失败",
+      "隐藏测例",
+      "latch",
+      "multi-driven",
+      "复位",
+      "locked",
+      "多时钟",
+      "SRAM 时序",
+      "X",
+      "后仿真"
+    ],
+    "verified": false,
+    "path": "symptoms/sim-vs-board.md",
+    "related": [
+      "latch-inferred",
+      "multi-driven",
+      "pll-lock-reset",
+      "x-propagation",
+      "timing-not-met"
+    ]
+  },
+  {
+    "id": "sram-byte-word-address",
+    "title": "字节地址与 SRAM 字地址混淆（地址没有除以 4）",
+    "kind": "symptom",
+    "labs": [
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "字地址",
+      "字节地址",
+      "除以 4",
+      "地址映射",
+      "sram_addr",
+      "base_ram_addr",
+      "be_n",
+      "SEL",
+      "按字编址",
+      "写错位置",
+      "地址加 4"
+    ],
+    "verified": false,
+    "path": "symptoms/sram-byte-word-address.md",
+    "related": [
+      "sram-tristate-xz",
+      "uart-status-byte-lane",
+      "lab4-tb-unmapped-addr"
+    ]
+  },
+  {
+    "id": "sram-tristate-xz",
+    "title": "SRAM 数据线读出 X 或 Z（三态与总线冲突）",
+    "kind": "symptom",
+    "labs": [
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "三态",
+      "inout",
+      "高阻",
+      "Z",
+      "X",
+      "base_ram_data",
+      "ext_ram_data",
+      "sram_data",
+      "be_n",
+      "oe_n",
+      "uart_rdn",
+      "uart_wrn",
+      "CPLD 串口",
+      "总线冲突"
+    ],
+    "verified": false,
+    "path": "symptoms/sram-tristate-xz.md",
+    "related": [
+      "multi-driven",
+      "x-propagation",
+      "sram-byte-word-address"
+    ]
+  },
+  {
+    "id": "supervisor-version-mismatch",
+    "title": "监控程序版本不一致：旧版分页 kernel 在新 QEMU 上报异常",
+    "kind": "symptom",
+    "labs": [
+      "lab1",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "supervisor",
+      "监控程序版本",
+      "v1.19",
+      "db17bbc",
+      "工具包",
+      "EN_PAGING",
+      "页表项",
+      "PTE",
+      "0xf1",
+      "mcause",
+      "exception during execution",
+      "QEMU"
+    ],
+    "verified": true,
+    "path": "symptoms/supervisor-version-mismatch.md",
+    "related": [
+      "gcc-zicsr-misa-spec",
+      "term-port-in-use"
+    ]
+  },
+  {
+    "id": "tb-uart-baud-mismatch",
+    "title": "处理器 testbench 的串口模型波特率与设计不一致，且没有 $finish",
+    "kind": "symptom",
+    "labs": [
+      "lab5",
+      "lab6"
+    ],
+    "keywords": [
+      "uart_model",
+      "波特率",
+      "baud",
+      "115200",
+      "9600",
+      "uart received",
+      "0xfe",
+      "finish",
+      "tb.sv",
+      "串口乱码",
+      "仿真不结束"
+    ],
+    "verified": true,
+    "path": "symptoms/tb-uart-baud-mismatch.md",
+    "related": [
+      "uart-status-byte-lane",
+      "base-ram-init-file",
+      "sim-vs-board"
+    ]
+  },
+  {
+    "id": "term-port-in-use",
+    "title": "QEMU 端口被占用或 term 连不上（6666/1234）",
+    "kind": "symptom",
+    "labs": [
+      "lab1",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "Address already in use",
+      "Failed to find an available port",
+      "Failed to establish TCP connection",
+      "6666",
+      "1234",
+      "QEMU",
+      "term.py",
+      "make sim",
+      "端口占用",
+      "gdb",
+      "欢迎语"
+    ],
+    "verified": true,
+    "path": "symptoms/term-port-in-use.md",
+    "related": [
+      "riscv-toolchain-prefix",
+      "supervisor-version-mismatch"
+    ]
+  },
+  {
+    "id": "timing-not-met",
+    "title": "实现后时序违例（Timing Failed / WNS 为负）",
+    "kind": "symptom",
+    "labs": [
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "时序违例",
+      "Timing Failed",
+      "Timing 38-282",
+      "WNS",
+      "TNS",
+      "关键路径",
+      "时钟频率",
+      "PLL",
+      "主频",
+      "上板不稳定",
+      "report_timing_summary"
+    ],
+    "verified": false,
+    "path": "symptoms/timing-not-met.md",
+    "related": [
+      "sim-vs-board",
+      "combinational-loop-iteration-limit"
+    ]
+  },
+  {
+    "id": "uart-status-byte-lane",
+    "title": "读串口状态寄存器 0x10000005 用错字节通道，轮询永不结束",
+    "kind": "symptom",
+    "labs": [
+      "lab4",
+      "lab5",
+      "lab6"
+    ],
+    "keywords": [
+      "0x10000005",
+      "0x10000000",
+      "串口状态",
+      "uart_controller",
+      "SEL",
+      "wb_sel",
+      "4'b0010",
+      "DAT_I",
+      "字节通道",
+      "byte lane",
+      "非对齐",
+      "轮询",
+      "lb"
+    ],
+    "verified": true,
+    "path": "symptoms/uart-status-byte-lane.md",
+    "related": [
+      "wishbone-stuck-no-ack",
+      "tb-uart-baud-mismatch",
+      "lab4-tb-unmapped-addr"
+    ]
+  },
+  {
+    "id": "vivado-path-issues",
+    "title": "路径问题导致 Vivado 打不开工程、综合失败或仿真读不到文件",
+    "kind": "symptom",
+    "labs": [
+      "ex0",
+      "lab2",
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "中文路径",
+      "中文用户名",
+      "计算机名",
+      "非法字符",
+      "绝对路径",
+      "Can't open project file",
+      "xpr",
+      "Windows",
+      "路径分隔符",
+      "综合失败",
+      "autorun"
+    ],
+    "verified": false,
+    "path": "symptoms/vivado-path-issues.md",
+    "related": [
+      "ci-vs-local",
+      "base-ram-init-file",
+      "xsim-antivirus"
+    ]
+  },
+  {
+    "id": "wishbone-stuck-no-ack",
+    "title": "Wishbone 请求一直等不到 ACK（CYC/STB 卡在 1）",
+    "kind": "symptom",
+    "labs": [
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "Wishbone",
+      "ACK",
+      "wb_ack",
+      "CYC",
+      "STB",
+      "总线卡住",
+      "无应答",
+      "wb_mux",
+      "select_error",
+      "ERR",
+      "地址映射",
+      "握手"
+    ],
+    "verified": true,
+    "path": "symptoms/wishbone-stuck-no-ack.md",
+    "related": [
+      "lab4-tb-unmapped-addr",
+      "lab3-tb-false-pass",
+      "uart-status-byte-lane"
+    ]
+  },
+  {
+    "id": "x-propagation",
+    "title": "仿真中出现 X 并扩散（未复位、未初始化、冲突）",
+    "kind": "symptom",
+    "labs": [
+      "ex0",
+      "lab2",
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "X",
+      "不定态",
+      "红色",
+      "未初始化",
+      "复位",
+      "多驱动",
+      "使能",
+      "总线",
+      "传播",
+      "波形",
+      "第一次出现"
+    ],
+    "verified": false,
+    "path": "symptoms/x-propagation.md",
+    "related": [
+      "reset-polarity",
+      "multi-driven",
+      "sram-tristate-xz",
+      "sim-vs-board",
+      "base-ram-init-file"
+    ]
+  },
+  {
+    "id": "xsim-antivirus",
+    "title": "Windows 上 XSim 无法启动或卡在编译步骤",
+    "kind": "symptom",
+    "labs": [
+      "ex0",
+      "lab2",
+      "lab3",
+      "lab4",
+      "lab5",
+      "lab6",
+      "ex2"
+    ],
+    "keywords": [
+      "xsim",
+      "xsim.exe",
+      "找不到",
+      "杀毒软件",
+      "antivirus",
+      "重装 Vivado",
+      "应用执行别名",
+      "App Execution Aliases",
+      "python",
+      "executing analysis and compilation step",
+      "reset behavioral simulation"
+    ],
+    "verified": false,
+    "path": "symptoms/xsim-antivirus.md",
+    "related": [
+      "vivado-path-issues"
+    ]
+  }
+]

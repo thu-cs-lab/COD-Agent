@@ -1,0 +1,30 @@
+{
+  "config": {
+    "lang": ["en"],
+    "separator": "[\\s\\u200b\\u3000\\-、。，．？！；]+",
+    "pipeline": ["stemmer"],
+    "fields": {"title": {"boost": 1000.0}, "text": {"boost": 1.0}, "tags": {"boost": 1000000.0}}
+  },
+  "docs": [
+    {"location": "", "title": "计组实验文档（测试样例）", "text": "<p>本文件是 COD-Agent 单元测试用的虚构文档，结构仿照 MkDocs Material 的搜索索引。</p>"},
+    {"location": "#_1", "title": "课程资源", "text": ""},
+    {"location": "labs/lab3/sram/", "title": "SRAM", "text": "<p>本页介绍实验板上静态存储器芯片的接口与读写过程。</p>"},
+    {"location": "labs/lab3/sram/#sram_1", "title": "SRAM 的信号", "text": "<p>控制信号都是低有效：<code>ce_n</code>、<code>oe_n</code>、<code>we_n</code>，字节使能是 <code>be_n[3:0]</code>。</p> <ul> <li>读：<code>ce_n=0, oe_n=0, we_n=1</code></li> <li>写：<code>ce_n=0, oe_n=1</code>，<code>we_n</code> 拉低一个周期<ul> <li>地址和数据在整个写过程中保持稳定</li> </ul> </li> </ul>"},
+    {"location": "labs/lab3/sram/#sram_2", "title": "SRAM 的时序", "text": "<p>读和写都需要若干个周期，下面两节分别说明。</p>"},
+    {"location": "labs/lab3/sram/#_2", "title": "读时序", "text": "<p>给出地址后要等一个周期，数据线上才出现读出的值，等待期间地址不能变化。</p> <ol> <li>第一个周期：给出地址并令 <code>oe_n=0</code></li> <li>第二个周期：采样 <code>base_ram_data</code></li> </ol>"},
+    {"location": "labs/lab3/sram/#_3", "title": "写时序", "text": "<p>写入占用三个周期，<code>we_n</code> 依次为 1、0、1。</p> <pre><code>always_ff @(posedge clk_i) begin\n    if (state == STATE_WRITE_2)\n        sram_we_n &lt;= 1'b0;\nend\n</code></pre> <p>写完以后令 <code>ce_n=1</code> 释放芯片。</p>"},
+    {"location": "labs/lab3/sram/#v-004", "title": "使用 <code>casez</code> 而不是 <code>casex</code>", "text": "<p>这一节只用于检查标题里的行内代码。</p>"},
+    {"location": "labs/lab3/wishbone/", "title": "Wishbone 总线协议", "text": "<p>Master 同时拉高 <code>CYC_O</code> 与 <code>STB_O</code> 发起请求，Slave 处理完成后拉高 <code>ACK_O</code> 一个周期。</p>"},
+    {"location": "labs/lab3/wishbone/#ack", "title": "握手与 ACK", "text": "<p>如果 Slave 始终不回 ACK，Master 会一直停在等待状态。请检查 Slave 状态机是否对每个请求都给出 ACK。</p>"},
+    {"location": "labs/lab4/uart_controller/", "title": "Wishbone 串口控制器", "text": "<p>串口控制器作为 Slave 挂在 Wishbone 总线上。</p>"},
+    {"location": "labs/lab4/uart_controller/#_2", "title": "寄存器定义", "text": "<p>数据寄存器在 <code>0x1000_0000</code>，状态寄存器在 <code>0x10000005</code>：第 0 位表示收到数据，第 5 位表示可以发送。</p> <p>读状态寄存器时 <code>SEL</code> 应为 <code>4'b0010</code>，数据位于 <code>DAT_I[15:8]</code>。</p>"},
+    {"location": "labs/lab5/pipeline-bubbles-flush/", "title": "气泡和冲刷", "text": "<p>出现数据冲突时需要插入气泡；分支跳转时需要冲刷已经取错的指令。</p>"},
+    {"location": "labs/lab5/pipeline-bubbles-flush/#_1", "title": "结构冲突", "text": "<p>取指和访存共用一个 SRAM 端口会产生结构冲突，需要仲裁器决定谁先访问。</p>"},
+    {"location": "labs/ex2/page-table/", "title": "页表实现提示", "text": "<p>Sv32 使用两级页表，<code>satp</code> 给出根页表所在的物理页号。</p>"},
+    {"location": "labs/ex2/page-table/#_1", "title": "查询页表", "text": "<p>非叶子页表项的 R、W、X 位必须全为 0，按照特权级规范给出的步骤逐级查询。</p>"},
+    {"location": "labs/ex3/qrc/", "title": "错误速查检查单", "text": "<ul> <li>仿真前确认复位用到了 PLL 的 <code>locked</code> 信号</li> <li>仿真开始后先等 PLL 锁定，再发起第一次访问</li> </ul>"},
+    {"location": "faq2025/", "title": "2025 常见问题", "text": "<p>本页收集本学期的提问。</p> <p>问：仿真提示 <code>Iteration limit</code> 怎么办？答：设计里存在组合逻辑环，先综合再查看日志。</p>"},
+    {"location": "labs/vivado/simulation/", "title": "Vivado 仿真", "text": "<p>在 Vivado 中运行行为仿真&amp;查看波形。</p><script>console.log('should be dropped')</script><style>p { color: red; }</style>"},
+    {"location": 42, "title": "malformed entry", "text": "<p>ignored</p>"}
+  ]
+}

@@ -15,6 +15,16 @@ from agent_libos.tools.base import model_safe_tool_error_message
 _AUTO_WAIT_MESSAGE_TOOL = "receive_process_messages"
 
 
+class ParallelToolBatchBudgetExceeded(ResourceLimitExceeded, ValueError):
+    """A parallel tool-call batch needs more tool calls than the budget has left.
+
+    As a ``ValueError`` it stays repairable: the action-repair loop asks the
+    model for a smaller batch. If repair attempts run out, the executor's
+    ``ResourceLimitExceeded`` boundary stops the process with outcome code
+    ``resource_limit_exceeded``, like any other exhausted budget.
+    """
+
+
 class LLMActionService:
     """Parse, validate, and dispatch model actions and narrow Host fallbacks."""
 
@@ -190,7 +200,7 @@ class LLMActionService:
                 },
             )
         except ResourceLimitExceeded as exc:
-            raise ValueError(
+            raise ParallelToolBatchBudgetExceeded(
                 f"parallel tool call batch exceeds remaining tool-call budget: {exc}"
             ) from exc
 

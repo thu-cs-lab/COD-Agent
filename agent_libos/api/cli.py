@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 import inspect
 import json
 import math
@@ -73,6 +74,8 @@ from agent_libos.api.semantic_public import (
 )
 
 _RUNTIME_DEFAULTS = DEFAULT_CONFIG.runtime
+_TUI_LANGUAGES = ("zh", "en")
+_TUI_STARTUP_ERROR_MAX_CHARS = 400
 _WORKFLOW_HELP = "Run an Image-bound workflow tool directly without an LLM turn"
 _WORKFLOW_RUN_HELP = "Spawn a workflow process and call one tool from its complete process table"
 _TASK_RUN_STATUS_VALUES = tuple(status.value for status in TaskRunStatus)
@@ -312,6 +315,15 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         help="Open the interactive terminal coding workbench (the default in a terminal with no arguments)",
     )
     tui.add_argument("project", nargs="?", default=".", help="Project directory. Defaults to the current directory.")
+    tui.add_argument(
+        "--language",
+        choices=_TUI_LANGUAGES,
+        default=None,
+        help=(
+            "Interface language: zh (Simplified Chinese) or en. "
+            "Omit to use gui.tui_language or the workbench default."
+        ),
+    )
     sub.add_parser("init", help="Initialize a runtime database")
     sub.add_parser("demo", help="Run the deterministic coding-agent demo")
     sub.add_parser("audit", help="Print audit trace")
@@ -1372,16 +1384,7 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("tui needs an interactive terminal for both input and output")
     selected_config = _load_runtime_config(args.config, parser)
     if args.command == "tui":
-        from agent_libos.api.tui import launch
-
-        launch(
-            Path(args.project),
-            db=args.db,
-            config=selected_config,
-            module_manifests=args.module_manifest,
-            trusted_modules=args.trusted_module,
-            trusted_module_sha256=args.trusted_module_sha256,
-        )
+        _run_terminal_workbench(args, selected_config, parser)
         return
     if args.command == "modules" and args.modules_command == "verify":
         return _print_json(_verify_module_manifest(selected_config, args))
@@ -1412,9 +1415,107 @@ def _mcp_cli_offline_command(args: argparse.Namespace) -> bool:
     )
 
 
+def _run_terminal_workbench(
+    args: argparse.Namespace,
+    config: AgentLibOSConfig,
+    parser: argparse.ArgumentParser,
+) -> None:
+    from agent_libos.api import tui
+
+    launch = tui.launch
+    options: dict[str, Any] = {
+        "db": args.db,
+        "config": config,
+        "module_manifests": args.module_manifest,
+        "trusted_modules": args.trusted_module,
+        "trusted_module_sha256": args.trusted_module_sha256,
+    }
+    language = getattr(args, "language", None)
+    if language is not None:
+        if not _accepts_keyword(launch, "language"):
+            parser.error("--language is not supported by this terminal workbench")
+        options["language"] = language
+    try:
+        launch(Path(args.project), **options)
+    except (LibOSError, OSError) as exc:
+        # The workbench owns a full-screen terminal: a JSON envelope on stdout
+        # would land in that terminal as noise, so report one plain line on
+        # stderr and keep the CLI failure exit status.
+        print(_terminal_workbench_failure_line(exc, language=language), file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+def _accepts_keyword(function: Any, name: str) -> bool:
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            parameter.name == name
+            and parameter.kind in {inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
+        )
+        for parameter in parameters
+    )
+
+
+def _terminal_workbench_failure_line(error: BaseException, *, language: str | None = None) -> str:
+    """One printable line naming the failure; never multi-line or escape-carrying."""
+
+    detail = " ".join(str(error).split())
+    detail = "".join(character if character.isprintable() else "?" for character in detail)
+    if len(detail) > _TUI_STARTUP_ERROR_MAX_CHARS:
+        detail = detail[: _TUI_STARTUP_ERROR_MAX_CHARS - 3] + "..."
+    reason = f"{type(error).__name__}: {detail}" if detail else type(error).__name__
+    if language == "zh":
+        return f"agent-libos tui 无法运行（{reason}）"
+    return f"agent-libos tui failed: {reason}"
+
+
+def _ensure_utf8_redirected_streams() -> None:
+    """Write redirected stdout/stderr as UTF-8 so output never dies on a codec.
+
+    A pipe or file inherits the locale (or PYTHONIOENCODING) codec, for example
+    GBK on Chinese Windows; ``ensure_ascii=False`` JSON carrying a character
+    outside that codec would otherwise raise UnicodeEncodeError midway through
+    a document. Terminals keep their own encoding because the console decides
+    how bytes are displayed there.
+    """
+
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None:
+            continue
+        try:
+            if stream.isatty():
+                continue
+            reconfigure = getattr(stream, "reconfigure", None)
+            if reconfigure is None:
+                continue
+            if (
+                _codec_name(getattr(stream, "encoding", None)) == "utf-8"
+                and getattr(stream, "errors", None) == "backslashreplace"
+            ):
+                continue
+            reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, LookupError, OSError, ValueError):
+            continue
+
+
+def _codec_name(encoding: object) -> str | None:
+    if not isinstance(encoding, str):
+        return None
+    try:
+        return codecs.lookup(encoding).name
+    except LookupError:
+        return None
+
+
 def cli(argv: list[str] | None = None) -> None:
     """Console boundary that maps domain errors to stable JSON and exit codes."""
 
+    _ensure_utf8_redirected_streams()
     try:
         main(argv)
     except LibOSError as exc:

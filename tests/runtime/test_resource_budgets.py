@@ -76,7 +76,10 @@ class TestResourceBudgets:
 
             assert not result["ok"]
             assert "parallel tool call batch exceeds remaining tool-call budget" in result["error"]
-            assert process.status == ProcessStatus.FAILED
+            # A batch over the remaining tool budget is a resource-limit stop,
+            # like every other budget overage, not a generic failure.
+            assert process.status == ProcessStatus.KILLED
+            assert process.outcome is not None and process.outcome.code == "resource_limit_exceeded"
             assert process.resource_usage.tool_calls == 0
             assert not any(record.action == "tool.call" for record in runtime.audit.trace())
         finally:

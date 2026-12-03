@@ -61,6 +61,8 @@ SDIST_INCLUDE = (
     "/SECURITY.md",
     "/agent_libos",
     "/benchmarks",
+    "/cod_agent",
+    "/install",
     "/config.yaml",
     "/docs",
     "/examples",
@@ -83,13 +85,20 @@ SDIST_EXCLUDE = (
     "/plan.md",
     "/uv.lock",
 )
-EXPECTED_CONSOLE_SCRIPTS = {
+CORE_CONSOLE_SCRIPTS = {
     "agent-libos": "agent_libos.api.cli:cli",
     "agent-libos-gui-server": "agent_libos.api.gui.server:main",
     "agent-libos-migrate-tool-groups": (
         "agent_libos.storage.tool_skill_migration:cli"
     ),
 }
+# COD-Agent, the course troubleshooting tutor, ships in the same wheel as a
+# product package next to the core runtime.
+PRODUCT_CONSOLE_SCRIPTS = {
+    "cod-agent": "cod_agent.cli:main",
+}
+EXPECTED_CONSOLE_SCRIPTS = {**CORE_CONSOLE_SCRIPTS, **PRODUCT_CONSOLE_SCRIPTS}
+WHEEL_TOP_LEVEL_PACKAGES = ("agent_libos", "cod_agent")
 BUILTIN_SKILL_IDS = (
     "agent-libos-skill-navigation",
     "agent-libos-authority-basics",
@@ -208,6 +217,16 @@ WHEEL_REQUIRED_FILES = frozenset(
         "agent_libos/api/tui/app.py",
         "agent_libos/api/gui/server.py",
         "agent_libos/storage/tool_skill_migration.py",
+        "cod_agent/__init__.py",
+        "cod_agent/cli.py",
+        # COD-Agent reads these through importlib.resources at run time.
+        "cod_agent/prompts/tutor_system.md",
+        "cod_agent/knowledge/policy.md",
+        "cod_agent/knowledge/index.json",
+        "cod_agent/assets/sim/pll_example_behav.sv",
+        "cod_agent/assets/sim/x28fxxxp30_stub.sv",
+        # Without it the course gateway preset quietly disappears from setup.
+        "cod_agent/course.toml",
     }
 ) | BUILTIN_SKILL_ARCHIVE_PATHS | MCP_WHEEL_REQUIRED_FILES
 SDIST_REQUIRED_FILES = frozenset(
@@ -268,10 +287,12 @@ _SDIST_INCLUDE_DIRECTORIES = frozenset(
     {
         "/agent_libos",
         "/benchmarks",
+        "/cod_agent",
         "/docs",
         "/examples",
         "/experiments",
         "/images",
+        "/install",
         "/modules",
         "/scripts",
         "/skills",
@@ -1008,8 +1029,13 @@ def _validate_wheel(wheel_path: Path, version: str) -> None:
         names = set(archive.namelist())
         for name in names:
             path = _safe_archive_path(name)
-            if not path.parts or path.parts[0] not in {"agent_libos", dist_info}:
-                raise ValueError(f"wheel contains a non-core top-level path: {name}")
+            if not path.parts or path.parts[0] not in {
+                *WHEEL_TOP_LEVEL_PACKAGES,
+                dist_info,
+            }:
+                raise ValueError(
+                    f"wheel contains an unexpected top-level path: {name}"
+                )
             if _looks_like_secret_file(path):
                 raise ValueError(
                     "wheel contains a secret-like file: "
@@ -1017,7 +1043,7 @@ def _validate_wheel(wheel_path: Path, version: str) -> None:
                 )
         missing = sorted(WHEEL_REQUIRED_FILES - names)
         if missing:
-            raise ValueError(f"wheel is missing core files: {missing}")
+            raise ValueError(f"wheel is missing required files: {missing}")
         builtin_paths = {
             name
             for name in names

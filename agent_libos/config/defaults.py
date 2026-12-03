@@ -295,6 +295,10 @@ class RuntimeDefaults:
     payload_retention_page_hard_limit: StrictInt = 1_000
     process_terminal_cleanup_recovery_page_size: StrictInt = 500
     process_terminal_cleanup_recovery_page_hard_limit: StrictInt = 5_000
+    # "builtin": the core module registers the built-in coding image under
+    # coding_image_id. "host": the Host registers its own AgentImage under that
+    # id after Runtime.open, so the core module must not build one.
+    coding_image_source: Literal["builtin", "host"] = "builtin"
 
     def __post_init__(self) -> None:
         if self.publication_recovery_max_attempts <= 0:
@@ -437,7 +441,15 @@ class GuiDefaults:
     tui_history_page_size: StrictInt = 8
     tui_input_history_limit: StrictInt = 50
     tui_theme: StrictStr = "textual-dark"
-
+    # Interface language: "zh", "en" or null to follow the environment/locale.
+    tui_language: Literal["zh", "en"] | None = None
+    # Optional per-turn soft limits for one attached terminal turn (null: none).
+    tui_turn_tool_budget: StrictInt | None = None
+    tui_turn_llm_call_budget: StrictInt | None = None
+    # Automatic resumes of a retryable model failure, with one delay per attempt
+    # (the last delay repeats when there are more attempts than delays).
+    tui_model_auto_retries: StrictInt = 0
+    tui_model_retry_backoff_s: tuple[StrictFloat, ...] = (5.0, 20.0)
 
 @dataclass(frozen=True, config=_PYDANTIC_CONFIG)
 class CapabilityDefaults:
@@ -613,6 +625,18 @@ class LLMProfile:
     context_window_tokens: int | None = None
     allow_custom_base_url: bool = False
     logical_call_timeout_s: StrictFloat | None = None
+    # Accept a chat completion whose finish_reason is "stop" while it carries
+    # tool calls (some OpenAI-compatible providers report it that way).
+    # "length" and "content_filter" are always rejected.
+    accept_stop_with_tool_calls: bool = False
+    # Send the parallel_tool_calls request field (false omits it entirely).
+    send_parallel_tool_calls: bool = True
+    # Send the per-tool "strict" schema flag (false omits it from every tool).
+    send_strict_tools: bool = True
+    # Completion tokens reserved per call for providers that bill reasoning
+    # beyond the requested max_tokens (None reserves max_tokens). Requests
+    # still ask for max_tokens; usage above this reserve still stops the process.
+    reserved_completion_tokens: StrictInt | None = None
 
     def __post_init__(self) -> None:
         tools = normalize_provider_tools(self.provider_tools)
@@ -847,6 +871,14 @@ class ShellDefaults:
         ShellCommandRule(("su",), match="prefix"),
         ShellCommandRule(("runas",), match="prefix"),
     )
+    # Extra Host environment variable names copied into shell children, on top
+    # of the fixed safe set. Host-controlled names (PATH, HOME, USERPROFILE,
+    # PYTHONUTF8, PYTHONIOENCODING, GIT_*, GCM_*) cannot be listed.
+    env_passthrough: tuple[str, ...] = ()
+    # Workspace-relative directory used as HOME/USERPROFILE for shell children
+    # (created on demand; it must stay inside the workspace). Null keeps the
+    # workspace root itself.
+    child_home: str | None = None
 
     @property
     def always_deny_level(self) -> ShellPolicyLevel:
@@ -1374,6 +1406,62 @@ def _validate_shell_config(shell: ShellDefaults, tools: ToolDefaults) -> None:
     _require_at_least("shell.stdout_hard_limit_chars", shell.stdout_hard_limit_chars, "shell.max_stdout_chars", shell.max_stdout_chars)
     _require_at_least("shell.stderr_hard_limit_chars", shell.stderr_hard_limit_chars, "shell.max_stderr_chars", shell.max_stderr_chars)
     _require_at_least("shell.timeout_hard_limit_s", shell.timeout_hard_limit_s, "tools.shell_timeout_s", tools.shell_timeout_s)
+    _validate_shell_env_passthrough(shell.env_passthrough)
+    if shell.child_home is not None:
+        shell_child_home_parts(shell.child_home)
+
+
+# Shell child environment entries that only the Host sets.
+SHELL_HOST_CONTROLLED_ENV_NAMES: Final = frozenset(
+    {"PATH", "HOME", "USERPROFILE", "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONNOUSERSITE"}
+)
+SHELL_HOST_CONTROLLED_ENV_PREFIXES: Final = ("GIT_", "GCM_")
+SHELL_CHILD_HOME_MAX_CHARS: Final = 255
+
+
+def is_host_controlled_shell_env_name(name: str) -> bool:
+    """Return whether a shell child variable is reserved for Host policy."""
+
+    folded = name.upper()
+    return folded in SHELL_HOST_CONTROLLED_ENV_NAMES or folded.startswith(
+        SHELL_HOST_CONTROLLED_ENV_PREFIXES
+    )
+
+
+def _validate_shell_env_passthrough(values: tuple[str, ...]) -> None:
+    seen: set[str] = set()
+    for index, value in enumerate(values):
+        label = f"shell.env_passthrough[{index}]"
+        if not isinstance(value, str) or _ENVIRONMENT_VARIABLE_NAME_PATTERN.fullmatch(value) is None:
+            raise ValueError(f"{label} must be a valid environment variable name")
+        if is_host_controlled_shell_env_name(value):
+            raise ValueError(f"{label} names a Host-controlled shell variable: {value}")
+        # Windows environment names are case-insensitive.
+        folded = value.upper()
+        if folded in seen:
+            raise ValueError(f"{label} repeats an earlier name: {value}")
+        seen.add(folded)
+
+
+def shell_child_home_parts(value: object, *, label: str = "shell.child_home") -> tuple[str, ...]:
+    """Validate a workspace-relative child HOME and return its path segments.
+
+    Only a lexical check: the shell provider still resolves the directory
+    inside the workspace and refuses links before using it.
+    """
+
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"{label} must be a non-empty workspace-relative path")
+    if len(value) > SHELL_CHILD_HOME_MAX_CHARS:
+        raise ValueError(f"{label} must be at most {SHELL_CHILD_HOME_MAX_CHARS} characters")
+    if any(character in "\\:" or ord(character) < 32 or ord(character) == 127 for character in value):
+        raise ValueError(f"{label} must use '/' separators without drive letters or control characters")
+    if value.startswith("/"):
+        raise ValueError(f"{label} must be relative to the workspace")
+    parts = tuple(value.split("/"))
+    if any(part in {"", ".", ".."} or part.endswith((" ", ".")) for part in parts):
+        raise ValueError(f"{label} must not contain empty, '.', '..' or dot/space-terminated segments")
+    return parts
 
 
 def _validate_deno_timeout_config(tools: ToolDefaults) -> None:
@@ -1521,6 +1609,16 @@ def _validate_runtime_config(runtime: RuntimeDefaults) -> None:
         "terminal_channel",
     ):
         _require_non_empty(name, getattr(runtime, name))
+    if runtime.coding_image_source not in {"builtin", "host"}:
+        raise ValueError("runtime.coding_image_source must be builtin or host")
+    if runtime.coding_image_source == "host" and runtime.coding_image_id in {
+        CURRENT_CODING_IMAGE_ID,
+        LEGACY_CODING_IMAGE_ID,
+    }:
+        raise ValueError(
+            "runtime.coding_image_id must name a Host image, not a built-in "
+            "coding image id, when runtime.coding_image_source is host"
+        )
     if runtime.store_backend == "postgres":
         if runtime.store_dsn is None:
             raise ValueError("runtime.store_dsn is required when runtime.store_backend is postgres")
@@ -1711,6 +1809,9 @@ def _validate_mcp_config(mcp: McpDefaults) -> None:
 
 
 TUI_THEME_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+# Bounds for the terminal workbench's automatic model-request resumes.
+TUI_MODEL_AUTO_RETRIES_MAX: Final = 10
+TUI_MODEL_RETRY_BACKOFF_MAX_S: Final = 600.0
 
 
 def _validate_gui_config(gui: GuiDefaults) -> None:
@@ -1734,6 +1835,27 @@ def _validate_gui_config(gui: GuiDefaults) -> None:
         _positive(f"gui.{name}", getattr(gui, name))
     if not TUI_THEME_PATTERN.fullmatch(gui.tui_theme):
         raise ValueError("gui.tui_theme must be a lowercase theme name such as 'textual-dark'")
+    if gui.tui_language not in {None, "zh", "en"}:
+        raise ValueError("gui.tui_language must be zh, en or null")
+    _positive_optional("gui.tui_turn_tool_budget", gui.tui_turn_tool_budget)
+    _positive_optional("gui.tui_turn_llm_call_budget", gui.tui_turn_llm_call_budget)
+    _nonnegative("gui.tui_model_auto_retries", gui.tui_model_auto_retries)
+    if gui.tui_model_auto_retries > TUI_MODEL_AUTO_RETRIES_MAX:
+        raise ValueError(f"gui.tui_model_auto_retries must be <= {TUI_MODEL_AUTO_RETRIES_MAX}")
+    if len(gui.tui_model_retry_backoff_s) > TUI_MODEL_AUTO_RETRIES_MAX:
+        raise ValueError(
+            f"gui.tui_model_retry_backoff_s must list at most {TUI_MODEL_AUTO_RETRIES_MAX} delays"
+        )
+    for index, delay in enumerate(gui.tui_model_retry_backoff_s):
+        _nonnegative(f"gui.tui_model_retry_backoff_s[{index}]", delay)
+        if delay > TUI_MODEL_RETRY_BACKOFF_MAX_S:
+            raise ValueError(
+                f"gui.tui_model_retry_backoff_s[{index}] must be <= {TUI_MODEL_RETRY_BACKOFF_MAX_S:g}"
+            )
+    if gui.tui_model_auto_retries > 0 and not gui.tui_model_retry_backoff_s:
+        raise ValueError(
+            "gui.tui_model_retry_backoff_s needs at least one delay when gui.tui_model_auto_retries > 0"
+        )
     _nonnegative("gui.scheduler_shutdown_join_timeout_s", gui.scheduler_shutdown_join_timeout_s)
     _nonnegative("gui.http_shutdown_delay_s", gui.http_shutdown_delay_s)
     _nonnegative("gui.object_task_wait_default_timeout_s", gui.object_task_wait_default_timeout_s)
@@ -2201,6 +2323,12 @@ def _validate_llm_profile_token_bounds(
         raise ValueError(
             f"{prefix} effective max_tokens must not exceed "
             "effective max_total_tokens_per_call"
+        )
+    reserved = profile.reserved_completion_tokens
+    if reserved is not None and not effective_max_tokens <= reserved <= effective_max_total_tokens:
+        raise ValueError(
+            f"{prefix}.reserved_completion_tokens must be at least the effective max_tokens "
+            "and at most the effective max_total_tokens_per_call"
         )
 
 
