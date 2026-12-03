@@ -59,7 +59,7 @@ def test_gbk_source_is_displayed_with_a_decoded_as_marker(work) -> None:
 
 def test_utf8_source_has_no_decoded_as_marker(work) -> None:
     root, runtime, pid = work
-    (root / "top.v").write_text(_LEGACY_TEXT, encoding="utf-8")
+    (root / "top.v").write_bytes(_LEGACY_TEXT.encode("utf-8"))  # write_text would add \r on Windows
 
     source = read_coding_source(runtime, pid, "top.v", ".", display_fallback=True)
 
