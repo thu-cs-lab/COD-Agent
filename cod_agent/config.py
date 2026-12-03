@@ -17,12 +17,13 @@ TUTOR_IMAGE_ID = f"cod-tutor:{__version__}"
 
 # Per-turn soft limits: at the soft limit the Host asks the tutor to wrap up;
 # past soft + max(4, soft // 4) it stops the turn (the conversation continues
-# with the next message).
-TURN_LLM_CALLS = 24
-TURN_TOOL_CALLS = 48
+# with the next message).  Generous on purpose: a hard bug can take a long
+# search, and the student pays for (and can stop) every call.
+TURN_LLM_CALLS = 360
+TURN_TOOL_CALLS = 720
 # Whole-conversation ceilings for one process (follow-up turns share it).
-PROCESS_TOOL_CALLS = 2_000
-PROCESS_LLM_CALLS = 800
+PROCESS_TOOL_CALLS = 30_000
+PROCESS_LLM_CALLS = 12_000
 VCD_READ_LIMIT = 32 * 1024 * 1024
 # Requests are not streamed, so a reasoning model can be silent for minutes
 # before an 8K-token answer arrives, and a timed-out request is still billed.

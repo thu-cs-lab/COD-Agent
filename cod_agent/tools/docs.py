@@ -93,9 +93,10 @@ def _index_status(index: DocsIndex, *, searched_docs: bool = True) -> IndexStatu
             )
         else:
             note = (
-                "Course docs are not downloaded on this computer"
+                "The course docs index is not on this computer"
                 + (", so only the built-in troubleshooting cards were searched" if searched_docs else "")
-                + f". The student can download the public course docs index with {_UPDATE_HINT}."
+                + f". The student can rerun the installer from the course-files bundle, or download the "
+                f"course docs index with {_UPDATE_HINT}."
             )
     elif status.stale:
         age = f"{status.age_days:.0f} days ago" if status.age_days is not None else "a while ago"

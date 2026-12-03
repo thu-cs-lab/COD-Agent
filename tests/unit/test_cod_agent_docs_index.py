@@ -316,6 +316,145 @@ def test_update_with_progress_prints_and_returns_exit_codes(tmp_path: Path) -> N
     assert any("Keeping the cached copy" in line for line in lines)
 
 
+# -- the copy in the course-files bundle ------------------------------------------------
+
+
+def _bundle(directory: Path, *, fetched_at: str = "2026-12-01T00:00:00+00:00", body: bytes | None = None,
+            source: bool = True) -> Path:
+    """A course-docs/ folder as the release build writes it."""
+
+    fetched = docs_index.fetch_search_index(transport=_server(body if body is not None else DOCS_JSON.read_bytes()))
+    record = {**fetched.source_record(), "fetched_at": fetched_at}
+    folder = directory / docs_index.BUNDLE_DOCS_DIR
+    folder.mkdir(parents=True)
+    (folder / docs_index.BUNDLE_INDEX_FILE).write_bytes(fetched.body)
+    if source:
+        (folder / docs_index.BUNDLE_SOURCE_FILE).write_text(json.dumps(record), encoding="utf-8")
+    return folder
+
+
+def test_fetch_for_the_bundle_records_where_and_when(tmp_path: Path) -> None:
+    fetched = docs_index.fetch_search_index(transport=_server(DOCS_JSON.read_bytes()))
+
+    record = fetched.source_record()
+    assert fetched.body == DOCS_JSON.read_bytes()
+    assert (fetched.pages, fetched.sections) == (9, 19)
+    assert record["format"] == docs_index.BUNDLE_FORMAT
+    assert record["source_url"] == DEFAULT_URL
+    assert record["etag"] == ETAG and record["last_modified"] == LAST_MODIFIED
+    assert record["sha256"] == docs_index.hashlib.sha256(fetched.body).hexdigest()
+    assert "仅供本课程内部学习使用" in record["notice"] == docs_index.DOCS_NOTICE_ZH
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        docs_index.fetch_search_index(transport=httpx.MockTransport(lambda request: httpx.Response(404)))
+    with pytest.raises(RuntimeError, match="not a valid search index"):
+        docs_index.fetch_search_index(transport=_server(b'{"docs": []}'))
+
+
+def test_import_fills_an_empty_cache_with_the_bundle_download_time(tmp_path: Path) -> None:
+    folder = _bundle(tmp_path / "bundle")
+    index = DocsIndex(tmp_path / "cache", cards=KnowledgeBase(tmp_path / "no-cards"))
+
+    result = index.import_bundle(folder)
+
+    assert result.ok and result.changed and (result.pages, result.sections) == (9, 19)
+    status = index.status()
+    assert status.available and status.fetched_at == "2026-12-01T00:00:00+00:00"
+    assert status.source_url == DEFAULT_URL and status.etag == ETAG
+    assert index.search("SRAM")[0].ref.startswith("labs/lab3/sram/")
+    # The bundled ETag lets a later update revalidate instead of downloading again.
+    seen: list[httpx.Request] = []
+    refreshed = index.update(transport=_server(DOCS_JSON.read_bytes(), seen=seen))
+    assert refreshed.ok and refreshed.not_modified
+    assert seen[0].headers["if-none-match"] == ETAG
+    assert index.status().fetched_at == "2026-12-01T00:00:00+00:00"
+
+
+def test_import_keeps_a_newer_cache_and_replaces_an_older_one(tmp_path: Path) -> None:
+    index = _index(tmp_path)  # downloaded now
+    downloaded = index.status().fetched_at
+    old = _bundle(tmp_path / "old", body=DOCS_JSON.read_bytes().replace(b"SRAM", b"SRAM2"))
+
+    kept = index.import_bundle(old)
+
+    assert kept.ok and kept.not_modified and not kept.changed
+    assert index.status().fetched_at == downloaded
+    newer = _bundle(tmp_path / "newer", fetched_at="2999-01-01T00:00:00+00:00",
+                    body=DOCS_JSON.read_bytes().replace(b"SRAM", b"SRAM3"))
+    replaced = index.import_bundle(newer)
+    assert replaced.ok and replaced.changed
+    assert index.status().fetched_at == "2999-01-01T00:00:00+00:00"
+    # The same content is never imported twice.
+    assert index.import_bundle(newer).not_modified
+
+
+def test_import_refuses_damaged_or_missing_files_and_keeps_the_cache(tmp_path: Path) -> None:
+    index = _index(tmp_path)
+    before = index.index_path.read_bytes()
+    damaged = _bundle(tmp_path / "damaged", fetched_at="2999-01-01T00:00:00+00:00")
+    (damaged / docs_index.BUNDLE_INDEX_FILE).write_bytes(b"{}")
+    invalid = _bundle(tmp_path / "invalid", fetched_at="2999-01-01T00:00:00+00:00", source=False)
+    (invalid / docs_index.BUNDLE_INDEX_FILE).write_bytes(b"<html>proxy login</html>")
+    # Without source.json the file time counts; make it newer than the cache so the file is read.
+    docs_index.os.utime(invalid / docs_index.BUNDLE_INDEX_FILE, (4_102_444_800, 4_102_444_800))  # 2100
+
+    results = {
+        "damaged": index.import_bundle(damaged),
+        "missing": index.import_bundle(tmp_path / "nowhere"),
+        "invalid": index.import_bundle(invalid),
+    }
+
+    assert not any(result.ok for result in results.values())
+    assert "损坏" in (results["damaged"].reason_zh or "")
+    assert "无法读取" in (results["missing"].reason_zh or "")
+    assert "不是有效的" in (results["invalid"].reason_zh or "")
+    assert index.index_path.read_bytes() == before
+
+
+def test_import_without_source_record_uses_the_file_time(tmp_path: Path) -> None:
+    folder = _bundle(tmp_path / "bundle", source=False)
+    file = folder / docs_index.BUNDLE_INDEX_FILE
+    docs_index.os.utime(file, (1_764_547_200, 1_764_547_200))  # 2025-12-01T00:00:00Z
+    index = DocsIndex(tmp_path / "cache", cards=KnowledgeBase(tmp_path / "no-cards"))
+
+    assert index.import_bundle(file).ok
+
+    status = index.status()
+    assert status.fetched_at == "2025-12-01T00:00:00+00:00" and status.etag is None
+    assert status.stale and status.source_url == DEFAULT_URL
+
+
+def test_import_with_progress_prints_the_notice_and_exit_codes(tmp_path: Path) -> None:
+    folder = _bundle(tmp_path / "bundle")
+    index = DocsIndex(tmp_path / "cache", cards=KnowledgeBase(tmp_path / "no-cards"))
+    lines: list[str] = []
+
+    assert index.import_with_progress(folder, lines.append) == 0
+    assert any("已导入课程文档索引：9 页、19 节（2026-12-01 从课程网站获取）" in line for line in lines)
+    assert docs_index.DOCS_NOTICE_ZH in lines
+    lines.clear()
+    assert index.import_with_progress(folder, lines.append) == 0
+    assert any("保留不变" in line for line in lines)
+    lines.clear()
+    assert index.import_with_progress(tmp_path / "nowhere", lines.append, chinese=False) == 1
+    assert any(line.startswith("Could not import the course docs index") for line in lines)
+
+
+def test_docs_import_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from cod_agent.cli import main
+
+    folder = _bundle(tmp_path / "bundle")
+
+    assert main(["docs", "import"]) == 2
+    assert "用法：cod-agent docs import" in capsys.readouterr().err
+    assert main(["docs", "status", str(folder)]) == 2
+    assert main(["docs", "import", str(folder)]) == 0
+    out = capsys.readouterr().out
+    assert "已导入课程文档索引：9 页、19 节" in out and docs_index.DOCS_NOTICE_ZH in out
+    assert main(["docs", "status"]) == 0
+    assert "已缓存 9 页、19 节（2026-12-01 从课程网站获取）" in capsys.readouterr().out
+    assert main(["docs", "import", str(tmp_path / "nowhere")]) == 1
+
+
 # -- status --------------------------------------------------------------------------
 
 

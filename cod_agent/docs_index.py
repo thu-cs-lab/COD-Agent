@@ -1,15 +1,19 @@
 """Course documentation index and troubleshooting knowledge cards (Host side).
 
-The course site is "All Rights Reserved", so COD-Agent never ships its text.
-The Host downloads the public MkDocs search index on request
-(``cod-agent docs update``) into the per-user cache, converts the HTML
-fragments to plain text and searches it locally together with the packaged
-troubleshooting cards in ``cod_agent/knowledge`` (original work).
+The course site is "All Rights Reserved", so neither the repository nor the
+wheel contains its text.  The course-files bundle carries a copy of the
+site's public MkDocs search index for internal course use; its installer
+imports that copy (``cod-agent docs import``), and the Host refreshes it on
+request (``cod-agent docs update``).  Both write the per-user cache, which
+holds the HTML fragments converted to plain text; it is searched locally
+together with the packaged troubleshooting cards in ``cod_agent/knowledge``
+(original work).
 
 Nothing in this module touches the student's workspace or an Agent libOS
 Runtime; the course tools in ``cod_agent.tools.docs`` only read its results.
-Network access happens only in :meth:`DocsIndex.update`, which the Host calls
-with a fixed URL; the model never supplies URLs.
+Network access happens only in :meth:`DocsIndex.update` and
+:func:`fetch_search_index`, which use a fixed URL; the model never supplies
+URLs.
 """
 
 from __future__ import annotations
@@ -42,9 +46,14 @@ if TYPE_CHECKING:
     from importlib.resources.abc import Traversable
 
 __all__ = [
+    "BUNDLE_DOCS_DIR",
+    "BUNDLE_INDEX_FILE",
+    "BUNDLE_SOURCE_FILE",
     "CACHE_FORMAT",
     "DEFAULT_SITE_URL",
     "DEFAULT_URL",
+    "DOCS_NOTICE_EN",
+    "DOCS_NOTICE_ZH",
     "LAB_DOC_PREFIXES",
     "LAB_IDS",
     "MAX_INDEX_BYTES",
@@ -55,8 +64,10 @@ __all__ = [
     "KnowledgeBase",
     "KnowledgeCard",
     "UpdateResult",
+    "FetchedIndex",
     "build_index",
     "citation_url",
+    "fetch_search_index",
     "html_to_text",
     "inline_text",
     "lab_of_location",
@@ -78,6 +89,20 @@ MAX_INDEX_ENTRIES = 20_000
 DEFAULT_TIMEOUT_S = 20.0
 STALE_AFTER_DAYS = 7
 USER_AGENT = "COD-Agent docs-index"
+# The copy in the course-files bundle: <bundle>/course-docs/search_index.json
+# plus source.json (where and when the release build downloaded it).
+BUNDLE_DOCS_DIR = "course-docs"
+BUNDLE_INDEX_FILE = "search_index.json"
+BUNDLE_SOURCE_FILE = "source.json"
+BUNDLE_FORMAT = 1
+DOCS_NOTICE_ZH = (
+    "课程文档索引来自计算机组成原理课程实验文档网站（" + DEFAULT_SITE_URL + "），"
+    "版权归课程所有，仅供本课程内部学习使用，请勿转发到课程以外。"
+)
+DOCS_NOTICE_EN = (
+    "The course docs index comes from the Computer Organization lab docs site (" + DEFAULT_SITE_URL + "); "
+    "it is for internal use within the course only. Do not share it outside the course."
+)
 
 # Lab ids used across COD-Agent (选做实验0, 实验1-6, 大实验进阶).
 LAB_IDS: tuple[str, ...] = ("ex0", "lab1", "lab2", "lab3", "lab4", "lab5", "lab6", "ex2")
@@ -518,17 +543,17 @@ class DocsStatus:
                     else "The course docs cache is unreadable; run `cod-agent docs update` again"
                 )
             return (
-                "课程文档：尚未下载（运行 cod-agent docs update 下载）"
+                "课程文档：本机还没有课程文档索引（运行 cod-agent docs update 从课程网站下载）"
                 if chinese
-                else "Course docs: not downloaded (run `cod-agent docs update`)"
+                else "Course docs: no index on this computer (run `cod-agent docs update`)"
             )
         day = (self.fetched_at or "")[:10]
         if chinese:
-            text = f"课程文档：已缓存 {self.pages} 页、{self.sections} 节（{day} 下载）"
+            text = f"课程文档：已缓存 {self.pages} 页、{self.sections} 节（{day} 从课程网站获取）"
             if self.stale:
                 text += "，已较旧，建议运行 cod-agent docs update 更新"
             return text
-        text = f"Course docs: {self.pages} pages, {self.sections} sections cached ({day})"
+        text = f"Course docs: {self.pages} pages, {self.sections} sections cached (from the course site, {day})"
         if self.stale:
             text += "; consider `cod-agent docs update`"
         return text
@@ -1323,6 +1348,88 @@ def _download(
         )
 
 
+def _parse_search_index(body: bytes, source_url: str) -> dict[str, Any]:
+    """Parse a raw ``search_index.json`` and convert it; raises ValueError/UnicodeDecodeError/RecursionError."""
+
+    return build_index(json.loads(body.decode("utf-8-sig")), source_url=source_url)
+
+
+def _read_bundle_source(index_file: Path) -> dict[str, Any]:
+    """The ``source.json`` beside a bundled index, with a usable source URL and
+    download time even when it is missing (then the file's modification time)."""
+
+    try:
+        raw = json.loads((index_file.parent / BUNDLE_SOURCE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = None
+    source: dict[str, Any] = dict(raw) if isinstance(raw, dict) and raw.get("format") == BUNDLE_FORMAT else {}
+    url = source.get("source_url")
+    source["source_url"] = url if isinstance(url, str) and url.startswith("https://") else DEFAULT_URL
+    fetched = _parse_iso(source.get("fetched_at"))
+    if fetched is None:
+        try:
+            fetched = datetime.fromtimestamp(index_file.stat().st_mtime, timezone.utc)
+        except OSError:
+            fetched = _utc_now()
+    source["fetched_at"] = _iso(fetched)
+    for name in ("checked_at", "etag", "last_modified", "sha256"):
+        if not isinstance(source.get(name), str):
+            source[name] = None
+    return source
+
+
+@dataclass(frozen=True)
+class FetchedIndex:
+    """A raw search index downloaded for the course-files bundle."""
+
+    body: bytes
+    fetched_at: str
+    source_url: str
+    etag: str | None
+    last_modified: str | None
+    pages: int
+    sections: int
+
+    def source_record(self) -> dict[str, Any]:
+        """The bundle's ``source.json``."""
+
+        return {
+            "format": BUNDLE_FORMAT,
+            "source_url": self.source_url,
+            "fetched_at": self.fetched_at,
+            "etag": self.etag,
+            "last_modified": self.last_modified,
+            "bytes": len(self.body),
+            "sha256": hashlib.sha256(self.body).hexdigest(),
+            "pages": self.pages,
+            "sections": self.sections,
+            "notice": DOCS_NOTICE_ZH,
+        }
+
+
+def fetch_search_index(url: str = DEFAULT_URL, *, timeout: float = 60.0,
+                       transport: httpx.BaseTransport | None = None) -> FetchedIndex:
+    """Download and validate the search index for a release bundle; raises RuntimeError."""
+
+    download = _download(url, {"Accept": "application/json", "User-Agent": USER_AGENT}, timeout=timeout,
+                         transport=transport)
+    if download.error is not None or download.status_code != 200:
+        raise RuntimeError(download.error or f"HTTP {download.status_code} from the course site")
+    try:
+        index = _parse_search_index(download.body, url)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise RuntimeError(f"the downloaded file is not a valid search index: {exc}") from exc
+    return FetchedIndex(
+        body=download.body,
+        fetched_at=_iso(_utc_now()),
+        source_url=url,
+        etag=download.etag,
+        last_modified=download.last_modified,
+        pages=len(index["pages"]),
+        sections=sum(len(page["sections"]) for page in index["pages"]),
+    )
+
+
 @dataclass(frozen=True)
 class _Section:
     location: str
@@ -1736,8 +1843,7 @@ class DocsIndex:
             )
         body = download.body
         try:
-            payload = json.loads(body.decode("utf-8-sig"))
-            index = build_index(payload, source_url=url)
+            index = _parse_search_index(body, url)
         except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             return failed(
                 f"the downloaded file is not a valid search index: {exc}",
@@ -1745,49 +1851,141 @@ class DocsIndex:
                 200,
             )
         fetched_at = _iso(_utc_now())
-        raw_sha = hashlib.sha256(body).hexdigest()
-        pages = len(index["pages"])
-        sections = sum(len(page["sections"]) for page in index["pages"])
-        meta: dict[str, Any] = {
-            "format": CACHE_FORMAT,
-            "fetched_at": fetched_at,
-            "checked_at": fetched_at,
-            "source_url": url,
-            "etag": download.etag,
-            "last_modified": download.last_modified,
-            "pages": pages,
-            "sections": sections,
-            "bytes": len(body),
-            "sha256": raw_sha,
-        }
-        index_bytes = _json_bytes({**index, "meta": meta})
-        meta["index_sha256"] = hashlib.sha256(index_bytes).hexdigest()
-        meta["index_bytes"] = len(index_bytes)
         try:
-            # index.json first: it carries its own copy of the metadata, so a
-            # crash between the two writes leaves a usable cache.
-            _atomic_write(self.index_path, index_bytes)
-            _atomic_write(self.meta_path, _json_bytes(meta))
+            meta = self._write_cache(index, body, source_url=url, fetched_at=fetched_at, checked_at=fetched_at,
+                                     etag=download.etag, last_modified=download.last_modified)
         except OSError as exc:
             return failed(
                 f"cannot write the docs cache in {self.cache_dir}: {exc}",
                 f"无法写入课程文档缓存（{self.cache_dir}）：{exc}",
                 200,
             )
-        with self._lock:
-            self._docs = None
-            self._searcher = None
         return UpdateResult(
             ok=True,
-            changed=previous is None or previous.get("sha256") != raw_sha,
+            changed=previous is None or previous.get("sha256") != meta["sha256"],
             status_code=200,
-            pages=pages,
-            sections=sections,
+            pages=meta["pages"],
+            sections=meta["sections"],
             size_bytes=len(body),
             elapsed_s=round(time.monotonic() - started, 3),
             fetched_at=fetched_at,
             source_url=url,
         )
+
+    def _write_cache(self, index: dict[str, Any], body: bytes, *, source_url: str, fetched_at: str,
+                     checked_at: str, etag: str | None, last_modified: str | None) -> dict[str, Any]:
+        """Replace the cache files with ``index`` (converted from ``body``); raises OSError."""
+
+        meta: dict[str, Any] = {
+            "format": CACHE_FORMAT,
+            "fetched_at": fetched_at,
+            "checked_at": checked_at,
+            "source_url": source_url,
+            "etag": etag,
+            "last_modified": last_modified,
+            "pages": len(index["pages"]),
+            "sections": sum(len(page["sections"]) for page in index["pages"]),
+            "bytes": len(body),
+            "sha256": hashlib.sha256(body).hexdigest(),
+        }
+        index_bytes = _json_bytes({**index, "meta": meta})
+        meta["index_sha256"] = hashlib.sha256(index_bytes).hexdigest()
+        meta["index_bytes"] = len(index_bytes)
+        # index.json first: it carries its own copy of the metadata, so a
+        # crash between the two writes leaves a usable cache.
+        _atomic_write(self.index_path, index_bytes)
+        _atomic_write(self.meta_path, _json_bytes(meta))
+        with self._lock:
+            self._docs = None
+            self._searcher = None
+        return meta
+
+    # -- import from the course-files bundle -----------------------------------
+    def import_bundle(self, path: Path | str) -> UpdateResult:
+        """Copy the search index shipped in the course-files bundle into the cache (never raises).
+
+        ``path`` is the bundle's ``course-docs`` folder or its
+        ``search_index.json``; ``source.json`` beside it says where and when
+        the release build downloaded the index, so a later ``docs update``
+        can revalidate it and its age shows in ``docs status``.  A cache
+        downloaded after the bundled copy is kept.
+        """
+
+        started = time.monotonic()
+        target = Path(path)
+        file = target / BUNDLE_INDEX_FILE if target.is_dir() else target
+
+        def failed(reason: str, reason_zh: str) -> UpdateResult:
+            return UpdateResult(ok=False, reason=_public_reason(reason), reason_zh=_public_reason(reason_zh),
+                                elapsed_s=round(time.monotonic() - started, 3))
+
+        try:
+            size = file.stat().st_size
+            if size > MAX_INDEX_BYTES:
+                return failed(f"{file.name} is larger than {_format_bytes(MAX_INDEX_BYTES)}",
+                              f"{file.name} 超过 {_format_bytes(MAX_INDEX_BYTES)} 上限")
+            body = file.read_bytes()
+        except OSError as exc:
+            return failed(f"cannot read {file}: {exc}", f"无法读取 {file}：{exc}")
+        source = _read_bundle_source(file)
+        digest = hashlib.sha256(body).hexdigest()
+        if source["sha256"] is not None and source["sha256"] != digest:
+            return failed(f"{file.name} does not match {BUNDLE_SOURCE_FILE}; the bundle is damaged",
+                          f"{file.name} 与 {BUNDLE_SOURCE_FILE} 记录的校验值不符，安装包可能已损坏")
+        url = source["source_url"]
+        fetched_at = source["fetched_at"]
+        current = self._load_docs()
+        if current is not None:
+            meta = self._current_meta(current)
+            cached = _parse_iso(meta.get("fetched_at"))
+            bundled = _parse_iso(fetched_at)
+            if meta.get("sha256") == digest or (cached and bundled and cached >= bundled):
+                return UpdateResult(ok=True, not_modified=True, pages=len(current.pages),
+                                    sections=len(current.by_section), fetched_at=meta.get("fetched_at"),
+                                    source_url=meta.get("source_url") or url,
+                                    elapsed_s=round(time.monotonic() - started, 3))
+        try:
+            index = _parse_search_index(body, url)
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            return failed(f"{file.name} is not a valid search index: {exc}",
+                          f"{file.name} 不是有效的课程文档搜索索引：{exc}")
+        try:
+            meta = self._write_cache(index, body, source_url=url, fetched_at=fetched_at,
+                                     checked_at=source.get("checked_at") or fetched_at,
+                                     etag=source.get("etag"), last_modified=source.get("last_modified"))
+        except OSError as exc:
+            return failed(f"cannot write the docs cache in {self.cache_dir}: {exc}",
+                          f"无法写入课程文档缓存（{self.cache_dir}）：{exc}")
+        return UpdateResult(ok=True, changed=True, pages=meta["pages"], sections=meta["sections"],
+                            size_bytes=len(body), elapsed_s=round(time.monotonic() - started, 3),
+                            fetched_at=fetched_at, source_url=url)
+
+    def import_with_progress(self, path: Path | str, print_fn: Callable[[str], Any] = print, *,
+                             chinese: bool = True) -> int:
+        """CLI helper for ``cod-agent docs import``; returns the exit code."""
+
+        def say(english: str, chinese_text: str) -> None:
+            print_fn(chinese_text if chinese else english)
+
+        result = self.import_bundle(path)
+        day = (result.fetched_at or "")[:10]
+        if result.ok and result.not_modified:
+            say(f"This computer already has the course docs index from {day} ({result.pages} pages); kept it.",
+                f"本机已有 {day} 获取的课程文档索引（{result.pages} 页），保留不变。")
+            return 0
+        if result.ok:
+            say(f"Imported the course docs index: {result.pages} pages, {result.sections} sections "
+                f"(downloaded from the course site on {day}). Cache: {self.cache_dir}",
+                f"已导入课程文档索引：{result.pages} 页、{result.sections} 节（{day} 从课程网站获取）。"
+                f"缓存位置：{self.cache_dir}")
+            say(DOCS_NOTICE_EN, DOCS_NOTICE_ZH)
+            return 0
+        say(f"Could not import the course docs index: {result.reason}",
+            f"导入课程文档索引失败：{result.reason_zh or result.reason}")
+        say("The tutor still works with its built-in troubleshooting cards; `cod-agent docs update` "
+            "downloads the index from the course site.",
+            "排障助手仍可使用内置排障卡片；也可以运行 cod-agent docs update 从课程网站下载。")
+        return 1
 
     def update_with_progress(
         self,

@@ -225,8 +225,6 @@ WHEEL_REQUIRED_FILES = frozenset(
         "cod_agent/knowledge/index.json",
         "cod_agent/assets/sim/pll_example_behav.sv",
         "cod_agent/assets/sim/x28fxxxp30_stub.sv",
-        # Without it the course gateway preset quietly disappears from setup.
-        "cod_agent/course.toml",
     }
 ) | BUILTIN_SKILL_ARCHIVE_PATHS | MCP_WHEEL_REQUIRED_FILES
 SDIST_REQUIRED_FILES = frozenset(

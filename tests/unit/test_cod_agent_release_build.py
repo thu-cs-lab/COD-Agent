@@ -1,34 +1,32 @@
 """Deterministic tests for scripts/build_cod_agent_release.py and the installer templates.
 
-No uv, network or package index is used: uv invocations go through fake runners,
-and installer runs use a fake uv, fake downloads and a scratch HOME.
+No uv, network or package index is used: uv invocations go through fake
+runners, and installer runs use a fake uv, a bundle folder and a scratch HOME.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
-import contextlib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import functools
 import hashlib
-import http.server
 import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import stat
 import subprocess
-import threading
-import time
+import sys
 import zipfile
 
 import pytest
 
+from cod_agent import docs_index
+from cod_agent.docs_index import DocsIndex, KnowledgeBase
 from scripts import build_cod_agent_release as release
 from scripts.build_cod_agent_release import (
+    BundleDocs,
     GitState,
     ReleaseError,
     check_platform_wheels,
@@ -36,33 +34,45 @@ from scripts.build_cod_agent_release import (
     escape_powershell_messages,
     export_constraints,
     inspect_wheel,
-    normalize_base_url,
     prepare_output_dir,
     read_versions,
+    render_install_cmd,
     render_install_ps1,
     render_install_sh,
+    render_readme,
     render_template,
     unescape_powershell_messages,
-    write_release,
+    write_bundle,
+    write_zip,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
 SH_TEMPLATE = (ROOT / "install" / "install.sh").read_text(encoding="utf-8")
 PS1_TEMPLATE = (ROOT / "install" / "install.ps1").read_text(encoding="utf-8")
+CMD_TEMPLATE = (ROOT / "install" / "install.cmd").read_text(encoding="utf-8")
+README_TEMPLATE = (ROOT / "install" / "README.txt").read_text(encoding="utf-8")
+STUDENT_GUIDE = (ROOT / "docs" / "cod-agent" / "student-guide.md").read_text(encoding="utf-8")
+DOCS_JSON = ROOT / "tests" / "fixtures" / "cod_agent" / "docs" / "search_index.json"
 SAMPLE_VALUES = {
     "VERSION": "2026.12.0",
     "AGENT_LIBOS_VERSION": "1.6.0",
     "TOOL_NAME": "agent-libos",
-    "BASE_URL": "https://lab.example.edu.cn/cod-agent/releases/2026.12.0",
     "WHEEL_NAME": "agent_libos-1.6.0-py3-none-any.whl",
     "WHEEL_SHA256": "a" * 64,
     "CONSTRAINTS_SHA256": "b" * 64,
+    "DOCS_DIR": release.DOCS_DIR,
     "PYTHON": release.DEFAULT_PYTHON,
     "PYTHON_WINDOWS_ARM64": release.WINDOWS_ARM64_PYTHON,
     "DEFAULT_INDEX": release.DEFAULT_INDEX,
     "PYTHON_MIRROR": release.PYTHON_INSTALL_MIRROR,
     "UV_MIN_VERSION": release.UV_MIN_VERSION,
 }
+CREATED_AT = datetime(2026, 12, 3, 8, 0, tzinfo=timezone.utc)
+
+needs_sh = pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="needs a POSIX shell")
+needs_pwsh = pytest.mark.skipif(
+    os.name == "nt" or shutil.which("pwsh") is None, reason="needs PowerShell 7 (pwsh) on macOS or Linux"
+)
 
 
 def _sha256(path: Path) -> str:
@@ -103,48 +113,6 @@ def _fake_wheel(
 
 
 # ---------------------------------------------------------------------------
-# --base-url
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    (
-        (
-            "https://lab.cs.tsinghua.edu.cn/cod-agent/releases/2026.12.0/",
-            "https://lab.cs.tsinghua.edu.cn/cod-agent/releases/2026.12.0",
-        ),
-        ("HTTPS://Lab.Example.EDU.cn/cod-agent", "https://lab.example.edu.cn/cod-agent"),
-        ("http://127.0.0.1:18765/2026.12.0", "http://127.0.0.1:18765/2026.12.0"),
-        ("http://localhost:8000/", "http://localhost:8000"),
-    ),
-)
-def test_base_url_is_normalized_without_trailing_slash(raw: str, expected: str) -> None:
-    assert normalize_base_url(raw) == expected
-
-
-@pytest.mark.parametrize(
-    "raw",
-    (
-        "http://lab.cs.tsinghua.edu.cn/cod-agent",
-        "ftp://lab.example.edu.cn/cod-agent",
-        "file:///tmp/cod-agent",
-        "https://student:secret@lab.example.edu.cn/cod-agent",
-        "https://lab.example.edu.cn/cod-agent?token=1",
-        "https://lab.example.edu.cn/cod-agent#latest",
-        "https://lab.example.edu.cn/cod-agent/../other",
-        "https://lab.example.edu.cn/it's",
-        "https://lab.example.edu.cn/$(id)",
-        "https://lab example.edu.cn/cod-agent",
-        "https://例子.cn/cod-agent",
-        "https://lab.example.edu.cn:99999/cod-agent",
-    ),
-)
-def test_base_url_rejects_remote_plain_http_and_unsafe_text(raw: str) -> None:
-    with pytest.raises(ReleaseError):
-        normalize_base_url(raw)
-
-
-# ---------------------------------------------------------------------------
 # Template rendering
 
 
@@ -154,25 +122,38 @@ def test_installer_templates_render_every_placeholder() -> None:
 
     for rendered in (script, powershell):
         assert "@@" not in rendered
-        assert SAMPLE_VALUES["BASE_URL"] in rendered
         assert SAMPLE_VALUES["WHEEL_SHA256"] in rendered
         assert SAMPLE_VALUES["CONSTRAINTS_SHA256"] in rendered
         assert SAMPLE_VALUES["DEFAULT_INDEX"] in rendered
         assert SAMPLE_VALUES["PYTHON_MIRROR"] in rendered
+        # Nothing is downloaded from a release server any more.
+        assert "BASE_URL" not in rendered and "ReleaseBaseUrl" not in rendered
     assert script.startswith("#!/bin/sh\n")
     assert "\r" not in script
     assert f"WHEEL_SHA256='{'a' * 64}'" in script
+    assert "DOCS_DIR_NAME='course-docs'" in script
     assert f"$WheelSha256 = '{'a' * 64}'" in powershell
+    assert "$DocsDirName = 'course-docs'" in powershell
     assert "$WindowsArm64Python = '3.12'" in powershell
+
+
+def test_bundle_layout_matches_what_the_docs_import_expects() -> None:
+    assert release.DOCS_DIR == docs_index.BUNDLE_DOCS_DIR
+    assert release.DOCS_INDEX_NAME == docs_index.BUNDLE_INDEX_FILE
+    assert release.DOCS_SOURCE_NAME == docs_index.BUNDLE_SOURCE_FILE
+    for template in (SH_TEMPLATE, PS1_TEMPLATE):
+        assert f"'{docs_index.BUNDLE_INDEX_FILE}'" in template or f"/{docs_index.BUNDLE_INDEX_FILE}\"" in template
 
 
 def test_template_rendering_rejects_missing_unknown_and_unsafe_values() -> None:
     with pytest.raises(ReleaseError, match="lacks placeholders"):
         render_template(SH_TEMPLATE.replace("@@WHEEL_SHA256@@", "0" * 64), SAMPLE_VALUES, name="install.sh")
+    with pytest.raises(ReleaseError, match="lacks placeholders"):
+        render_template(SH_TEMPLATE.replace("@@DOCS_DIR@@", "course-docs"), SAMPLE_VALUES, name="install.sh")
     with pytest.raises(ReleaseError, match="unknown placeholders"):
         render_template(SH_TEMPLATE + "\n# @@SURPRISE@@\n", SAMPLE_VALUES, name="install.sh")
     for key, value in (
-        ("BASE_URL", "https://lab.example.edu.cn/x'; rm -rf ~; echo '"),
+        ("DOCS_DIR", "course docs'; rm -rf ~; echo '"),
         ("TOOL_NAME", "$(id)"),
         ("WHEEL_NAME", "agent libos.whl"),
         ("VERSION", "2026.12.0\nexit 0"),
@@ -211,7 +192,64 @@ def test_powershell_messages_reject_backslashes_and_text_outside_the_block() -> 
         escape_powershell_messages(PS1_TEMPLATE + "\n# BEGIN COD-AGENT MESSAGES\n# END COD-AGENT MESSAGES\n")
 
 
-@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="needs a POSIX shell")
+def test_install_cmd_is_ascii_crlf_and_restores_its_message() -> None:
+    rendered = render_install_cmd(CMD_TEMPLATE)
+
+    assert rendered.isascii()
+    assert rendered.startswith("@echo off\r\n") and rendered.endswith("\r\n")
+    assert "\n" not in rendered.replace("\r\n", "")
+    assert unescape_powershell_messages(rendered).replace("\r\n", "\n") == CMD_TEMPLATE.replace("\r\n", "\n")
+    assert "\\u5b89\\u88c5" in rendered  # 安装
+    assert '-ExecutionPolicy Bypass -File "%~dp0install.ps1"' in rendered
+    assert '"COD_AGENT_BUNDLE_DIR=%~dp0"' in rendered
+    assert 'if not "%COD_AGENT_NO_PAUSE%"=="1" pause' in rendered
+    lines = rendered.split("\r\n")
+    labels = {line[1:] for line in lines if line.startswith(":")}
+    targets = {match for line in lines for match in re.findall(r"\bgoto (\w+)", line)}
+    assert targets and targets <= labels
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    (
+        (("安装失败：", "安装失败 100%："), "'%'"),
+        (("安装失败：", "安装失败！!"), "'!'"),
+        (("安装失败：", "安装失败 C:\\temp："), "backslashes"),
+        (("rem END COD-AGENT MESSAGES", "rem END"), "exactly one messages block"),
+        (("rem COD-Agent installer entry", "rem COD-Agent 安装入口"), "non-ASCII"),
+        (("setlocal", "setlocal @@VERSION@@"), "'@@'"),
+        (("@echo off", "echo on"), "@echo off"),
+    ),
+)
+def test_install_cmd_rejects_text_cmd_would_change(change: tuple[str, str], error: str) -> None:
+    old, new = change
+    assert old in CMD_TEMPLATE
+
+    with pytest.raises(ReleaseError, match=error):
+        render_install_cmd(CMD_TEMPLATE.replace(old, new, 1))
+
+
+def test_readme_is_crlf_and_keeps_the_docs_section_only_with_docs() -> None:
+    notice = docs_index.DOCS_NOTICE_ZH
+
+    with_docs = render_readme(README_TEMPLATE, version="2026.12.0", docs_notice=notice)
+    without = render_readme(README_TEMPLATE, version="2026.12.0", docs_notice=None)
+
+    for text in (with_docs, without):
+        assert "\n" not in text.replace("\r\n", "")
+        assert "@@" not in text
+        assert text.startswith("COD-Agent 计组实验排障助手 2026.12.0\r\n")
+        assert "install.cmd" in text and "install.sh" in text and "cod-agent setup" in text
+    assert "course-docs" in with_docs and with_docs.endswith(notice + "\r\n")
+    assert "课程文档索引" not in without and "course-docs" not in without
+    assert without.endswith("这个文件夹可以删除。\r\n")
+    with pytest.raises(ReleaseError, match="@@VERSION@@ once"):
+        render_readme(README_TEMPLATE.replace("@@VERSION@@", "x"), version="2026.12.0", docs_notice=notice)
+    with pytest.raises(ReleaseError, match="@@DOCS_NOTICE@@ once"):
+        render_readme(README_TEMPLATE + "@@DOCS_NOTICE@@\n", version="2026.12.0", docs_notice=notice)
+
+
+@needs_sh
 def test_rendered_shell_installer_passes_posix_syntax_checks(tmp_path: Path) -> None:
     script = tmp_path / "install.sh"
     script.write_bytes(render_install_sh(SH_TEMPLATE, SAMPLE_VALUES).encode("utf-8"))
@@ -228,7 +266,7 @@ def test_shell_installer_braces_every_variable_next_to_chinese_text() -> None:
     assert unbraced == []
 
 
-@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="needs a POSIX shell")
+@needs_sh
 def test_unrendered_shell_template_refuses_to_run(tmp_path: Path) -> None:
     completed = subprocess.run(
         ["sh", str(ROOT / "install" / "install.sh")],
@@ -248,151 +286,10 @@ def test_unrendered_shell_template_refuses_to_run(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Old-download cleanup: the installers' cleanup blocks run verbatim on a scratch cache
+# Installer runs: a bundle folder, a fake uv and a scratch HOME (never the real ones)
 
-_CLEANUP_MARKER = "Keep only this release's download"
-
-
-def _cleanup_block(template: str, end_line: str) -> str:
-    lines = template.splitlines()
-    start = next(index for index, line in enumerate(lines) if _CLEANUP_MARKER in line)
-    end = next(index for index in range(start, len(lines)) if lines[index].strip() == end_line)
-    return "\n".join(lines[start:end])
-
-
-def _seed_old_downloads(install_root: Path) -> set[str]:
-    """Create the current release, an older one, a foreign folder and a mixed folder.
-
-    Partial downloads are named ``<file>.part.<pid>`` (``<file>.part`` before);
-    one in the current release may belong to an installer that is still running.
-    Returns the relative paths the cleanup must keep.
-    """
-    layout = {
-        "2026.12.0": (
-            "constraints.txt",
-            "agent_libos-1.6.0-py3-none-any.whl",
-            "agent_libos-1.6.0-py3-none-any.whl.part.4242",
-        ),
-        "2026.11.9": (
-            "constraints.txt",
-            "agent_libos-1.5.0-py3-none-any.whl",
-            "agent_libos-1.5.0-py3-none-any.whl.part",
-            "agent_libos-1.5.0-py3-none-any.whl.part.4242",
-            "constraints.txt.part.4243",
-        ),
-        "2026.11.8": ("notes.txt",),
-        "2026.11.7": ("constraints.txt", "agent_libos-1.5.0-py3-none-any.whl", "keep.txt"),
-    }
-    for folder, names in layout.items():
-        (install_root / folder).mkdir(parents=True)
-        for name in names:
-            (install_root / folder / name).write_text("x", encoding="ascii")
-    (install_root / "loose.txt").write_text("x", encoding="ascii")
-    return {
-        "2026.12.0",
-        "2026.12.0/constraints.txt",
-        "2026.12.0/agent_libos-1.6.0-py3-none-any.whl",
-        "2026.12.0/agent_libos-1.6.0-py3-none-any.whl.part.4242",
-        "2026.11.8",
-        "2026.11.8/notes.txt",
-        "2026.11.7",
-        "2026.11.7/keep.txt",
-        "loose.txt",
-    }
-
-
-def _remaining(install_root: Path) -> set[str]:
-    return {path.relative_to(install_root).as_posix() for path in install_root.rglob("*")}
-
-
-@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="needs a POSIX shell")
-def test_shell_installer_cleanup_removes_only_its_own_old_downloads(tmp_path: Path) -> None:
-    install_root = tmp_path / "install"
-    expected = _seed_old_downloads(install_root)
-    block = _cleanup_block(SH_TEMPLATE, "say ''")
-    script = tmp_path / "cleanup.sh"
-    script.write_text(
-        "set -u\n"
-        f"install_root={shlex.quote(str(install_root))}\n"
-        f"release_dir={shlex.quote(str(install_root / '2026.12.0'))}\n"
-        "CONSTRAINTS_NAME='constraints.txt'\n"
-        f"{block}\n"
-        f"install_root={shlex.quote(str(tmp_path / 'missing'))}\n"
-        f"{block}\n"
-        "echo cleanup-finished\n",
-        encoding="utf-8",
-    )
-
-    completed = subprocess.run(
-        ["sh", str(script)], capture_output=True, text=True, timeout=60, check=False
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.strip() == "cleanup-finished"
-    assert completed.stderr == ""
-    assert _remaining(install_root) == expected
-
-
-@pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs PowerShell 7 (pwsh)")
-def test_powershell_installer_cleanup_removes_only_its_own_old_downloads(tmp_path: Path) -> None:
-    install_root = tmp_path / "install"
-    expected = _seed_old_downloads(install_root)
-    block = _cleanup_block(PS1_TEMPLATE, "Write-Host ''")
-
-    def literal(path: Path) -> str:
-        return "'" + str(path).replace("'", "''") + "'"
-
-    script = tmp_path / "cleanup.ps1"
-    script.write_text(
-        "$ErrorActionPreference = 'Stop'\n"
-        f"$installRoot = {literal(install_root)}\n"
-        "$CodAgentVersion = '2026.12.0'\n"
-        "$ConstraintsName = 'constraints.txt'\n"
-        f"{block}\n"
-        f"$installRoot = {literal(tmp_path / 'missing')}\n"
-        f"{block}\n"
-        "Write-Output 'cleanup-finished'\n",
-        encoding="ascii",
-    )
-    pwsh_home = tmp_path / "pwsh-home"
-    env = {
-        **os.environ,
-        "POWERSHELL_TELEMETRY_OPTOUT": "1",
-        "POWERSHELL_UPDATECHECK": "Off",
-        "PSModuleAnalysisCachePath": str(pwsh_home / "ModuleAnalysisCache"),
-    }
-    if os.name != "nt":
-        env.update(
-            XDG_CONFIG_HOME=str(pwsh_home / "config"),
-            XDG_DATA_HOME=str(pwsh_home / "data"),
-            XDG_CACHE_HOME=str(pwsh_home / "cache"),
-        )
-    command = [str(shutil.which("pwsh")), "-NoProfile", "-NonInteractive"]
-    if os.name == "nt":
-        command += ["-ExecutionPolicy", "Bypass"]
-    command += ["-File", str(script)]
-
-    completed = subprocess.run(
-        command,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-        check=False,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.strip() == "cleanup-finished"
-    assert _remaining(install_root) == expected
-
-
-# ---------------------------------------------------------------------------
-# Installer runs: a fake uv, fake downloads and a scratch HOME (never the real ones)
-
-_RELEASED_WHEEL = b"released wheel bytes\n" * 4096
-_RELEASED_CONSTRAINTS = b"pyyaml==6.0.3\n"
+_BUNDLED_WHEEL = b"bundled wheel bytes\n" * 4096
+_BUNDLED_CONSTRAINTS = b"pyyaml==6.0.3\n"
 
 _FAKE_UV = """#!/bin/sh
 # Fake uv: logs its arguments; never touches the network or the real HOME.
@@ -408,7 +305,7 @@ case "$1" in
         case "$2" in
             install)
                 mkdir -p "$FAKE_UV_BIN"
-                printf '#!/bin/sh\\necho "COD-Agent fake"\\n' > "$FAKE_UV_BIN/cod-agent"
+                cp "$FAKE_COD_AGENT_SRC" "$FAKE_UV_BIN/cod-agent"
                 chmod +x "$FAKE_UV_BIN/cod-agent"
                 ;;
             dir) echo "$FAKE_UV_BIN" ;;
@@ -418,65 +315,32 @@ esac
 exit 0
 """
 
-# Fake curl for file:// URLs.  With FAKE_CURL_PAUSE_DIR set, a wheel download
-# stops halfway: the first one until a second one is halfway too, the second
-# one until the test creates first-exited.  Like curl, it writes through one
-# open descriptor.
-_FAKE_CURL = """#!/bin/sh
-for arg in "$@"; do url=$arg; done
-dest=''
-while [ $# -gt 0 ]; do
-    if [ "$1" = -o ]; then dest=$2; fi
-    shift
-done
-src=${url#file://}
-[ -f "$src" ] || exit 22
-wait_for() {
-    tries=0
-    while [ ! -e "$1" ]; do
-        tries=$((tries + 1))
-        [ "$tries" -le 1200 ] || exit 28
-        sleep 0.05
-    done
-}
-case "$src" in
-    *.whl)
-        if [ -n "${FAKE_CURL_PAUSE_DIR:-}" ]; then
-            pause=$FAKE_CURL_PAUSE_DIR
-            if mkdir "$pause/first" 2>/dev/null; then role=first; else role=second; fi
-            half=$(( $(wc -c < "$src") / 2 ))
-            exec 3> "$dest"
-            head -c "$half" "$src" >&3
-            : > "$pause/$role-half"
-            if [ "$role" = first ]; then wait_for "$pause/second-half"; else wait_for "$pause/first-exited"; fi
-            tail -c +"$((half + 1))" "$src" >&3
-            exec 3>&-
-            exit 0
-        fi
-        ;;
+# The cod-agent that the fake `uv tool install` puts on PATH.
+_FAKE_COD_AGENT = """#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_COD_AGENT_LOG"
+case "${1:-}" in
+    --version) echo "COD-Agent fake" ;;
+    docs) exit "${FAKE_DOCS_EXIT:-0}" ;;
 esac
-cat "$src" > "$dest"
+exit 0
 """
 
 
 @dataclass(frozen=True)
 class _Sandbox:
     root: Path
-    served: Path
+    bundle: Path
     home: Path
     cod_home: Path
     uv_log: Path
+    cod_agent_log: Path
     env: dict[str, str]
-
-    @property
-    def release_cache(self) -> Path:
-        return self.cod_home / "cache" / "install" / SAMPLE_VALUES["VERSION"]
 
     def values(self) -> dict[str, str]:
         return {
             **SAMPLE_VALUES,
-            "WHEEL_SHA256": hashlib.sha256(_RELEASED_WHEEL).hexdigest(),
-            "CONSTRAINTS_SHA256": hashlib.sha256(_RELEASED_CONSTRAINTS).hexdigest(),
+            "WHEEL_SHA256": hashlib.sha256(_BUNDLED_WHEEL).hexdigest(),
+            "CONSTRAINTS_SHA256": hashlib.sha256(_BUNDLED_CONSTRAINTS).hexdigest(),
         }
 
     def uv_commands(self) -> list[str]:
@@ -484,207 +348,232 @@ class _Sandbox:
             return []
         return [line.split()[0] for line in self.uv_log.read_text(encoding="utf-8").splitlines() if line]
 
-    def shell_installer(self) -> Path:
-        script = self.root / "install.sh"
-        script.write_bytes(render_install_sh(SH_TEMPLATE, self.values()).encode("utf-8"))
-        return script
+    def cod_agent_calls(self) -> list[str]:
+        if not self.cod_agent_log.exists():
+            return []
+        return self.cod_agent_log.read_text(encoding="utf-8").splitlines()
+
+    def docs_import(self) -> str:
+        return f"docs import {self.bundle.resolve() / release.DOCS_DIR}"
+
+    def written_files(self) -> list[Path]:
+        return [path for path in self.cod_home.rglob("*") if not path.is_dir()]
 
 
-def _sandbox(tmp_path: Path, *, uv_version: str = "0.13.10") -> _Sandbox:
-    """A release served from a folder, fake uv and curl first on PATH, a scratch HOME.
+def _sandbox(tmp_path: Path, *, bundle_name: str = "下载/COD-Agent 2026.12.0", docs: bool = True) -> _Sandbox:
+    """An extracted bundle, a fake uv first on PATH and a scratch HOME.
 
-    The environment is built from scratch, so the installer cannot find the
-    developer's uv, caches or shell files through inherited variables.
+    The bundle folder has a space and Chinese characters in its path, as a
+    student's Downloads folder may.  The environment is built from scratch, so
+    the installer cannot find the developer's uv, caches or shell files
+    through inherited variables.
     """
     root = tmp_path / "sandbox"
-    tools, served, home = root / "tools", root / "served", root / "home"
-    for directory in (tools, served, home):
+    tools, home, bundle = root / "tools", root / "home", root / bundle_name
+    for directory in (tools, home, bundle):
         directory.mkdir(parents=True)
-    for name, text in (("uv", _FAKE_UV), ("curl", _FAKE_CURL)):
+    for name, text in (("uv", _FAKE_UV), ("fake-cod-agent", _FAKE_COD_AGENT)):
         (tools / name).write_text(text, encoding="utf-8")
         (tools / name).chmod(0o755)
-    (served / SAMPLE_VALUES["WHEEL_NAME"]).write_bytes(_RELEASED_WHEEL)
-    (served / "constraints.txt").write_bytes(_RELEASED_CONSTRAINTS)
+    (bundle / SAMPLE_VALUES["WHEEL_NAME"]).write_bytes(_BUNDLED_WHEEL)
+    (bundle / "constraints.txt").write_bytes(_BUNDLED_CONSTRAINTS)
+    if docs:
+        (bundle / release.DOCS_DIR).mkdir()
+        shutil.copyfile(DOCS_JSON, bundle / release.DOCS_DIR / release.DOCS_INDEX_NAME)
     cod_home = root / "cod-home"
-    uv_log = root / "uv.log"
+    uv_log, cod_agent_log = root / "uv.log", root / "cod-agent.log"
     env = {
         "PATH": f"{tools}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
         "HOME": str(home),
-        "LANG": "C.UTF-8",
+        # The macOS Terminal default; bash 3.2 misreads "$name中" only in a UTF-8 locale.
+        "LANG": "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8",
         "COD_AGENT_HOME": str(cod_home),
-        "COD_AGENT_BASE_URL": f"file://{served}",
         "COD_AGENT_NO_MODIFY_PATH": "1",
         "FAKE_UV_LOG": str(uv_log),
-        "FAKE_UV_VERSION": uv_version,
+        "FAKE_UV_VERSION": "0.13.10",
         "FAKE_UV_BIN": str(root / "uv-bin"),
+        "FAKE_COD_AGENT_SRC": str(tools / "fake-cod-agent"),
+        "FAKE_COD_AGENT_LOG": str(cod_agent_log),
     }
-    return _Sandbox(root, served, home, cod_home, uv_log, env)
+    box = _Sandbox(root, bundle, home, cod_home, uv_log, cod_agent_log, env)
+    (bundle / "install.sh").write_bytes(render_install_sh(SH_TEMPLATE, box.values()).encode("utf-8"))
+    (bundle / "install.sh").chmod(0o755)
+    (bundle / "install.ps1").write_bytes(render_install_ps1(PS1_TEMPLATE, box.values()).encode("ascii"))
+    return box
 
 
-def _wait_for_file(path: Path, process: subprocess.Popen[str]) -> None:
-    deadline = time.monotonic() + 60
-    while not path.exists():
-        if process.poll() is not None:
-            _, stderr = process.communicate()
-            pytest.fail(f"installer exited ({process.returncode}) before {path.name}:\n{stderr}")
-        if time.monotonic() > deadline:
-            process.kill()
-            pytest.fail(f"timed out waiting for {path.name}")
-        time.sleep(0.05)
+def _run_sh(box: _Sandbox, script: str, *, cwd: Path, env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["sh", script],
+        cwd=cwd,
+        env=dict(env if env is not None else box.env),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
 
 
-@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="needs a POSIX shell")
-@pytest.mark.parametrize("uv_version", ("0.13.10", "0.1.0"), ids=("uv-ready", "uv-too-old"))
-def test_shell_installer_rejects_a_bad_download_before_installing_uv_or_python(
-    tmp_path: Path, uv_version: str
+@needs_sh
+@pytest.mark.parametrize(
+    ("damage", "message"),
+    (
+        ("wheel", "文件校验失败：agent_libos-1.6.0-py3-none-any.whl"),
+        ("constraints", "找到 constraints.txt"),
+    ),
+)
+def test_shell_installer_stops_on_a_damaged_bundle_before_running_uv(
+    tmp_path: Path, damage: str, message: str
 ) -> None:
-    box = _sandbox(tmp_path, uv_version=uv_version)
-    (box.served / SAMPLE_VALUES["WHEEL_NAME"]).write_bytes(b"replaced by a caching proxy\n")
-    uv_installer = box.root / "uv-installer.sh"
-    uv_installer.write_text(f": > {shlex.quote(str(box.root / 'uv-installer-ran'))}\n", encoding="utf-8")
-    env = {**box.env, "COD_AGENT_UV_INSTALLER_URL": f"file://{uv_installer}"}
+    box = _sandbox(tmp_path)
+    if damage == "wheel":
+        (box.bundle / SAMPLE_VALUES["WHEEL_NAME"]).write_bytes(b"cut off by an interrupted download\n")
+    else:
+        (box.bundle / "constraints.txt").unlink()
 
-    completed = subprocess.run(
-        ["sh", str(box.shell_installer())],
-        cwd=box.root,
+    completed = _run_sh(box, str(box.bundle / "install.sh"), cwd=box.root)
+
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert message in completed.stderr
+    assert "重新下载压缩包" in completed.stderr
+    assert box.uv_commands() == []
+    assert box.cod_agent_calls() == []
+    assert list(box.home.iterdir()) == []
+    assert box.written_files() == []
+
+
+@needs_sh
+def test_shell_installer_installs_from_the_bundle_and_imports_the_docs(tmp_path: Path) -> None:
+    box = _sandbox(tmp_path)
+    elsewhere = box.root / "elsewhere"
+    elsewhere.mkdir()
+
+    completed = _run_sh(box, str(box.bundle / "install.sh"), cwd=elsewhere)
+
+    assert completed.returncode == 0, completed.stderr
+    assert "校验通过：agent_libos-1.6.0-py3-none-any.whl" in completed.stdout
+    assert "自检通过：COD-Agent fake" in completed.stdout
+    assert f"安装包：{box.bundle.resolve()}" in completed.stdout
+    assert "安装包文件夹现在可以删除。" in completed.stdout
+    assert box.uv_commands() == ["--version", "python", "python", "tool", "tool"]
+    install = next(line for line in box.uv_log.read_text(encoding="utf-8").splitlines() if line.startswith("tool install"))
+    assert install.endswith(f"--constraints {box.bundle.resolve()}/constraints.txt "
+                            f"{box.bundle.resolve()}/{SAMPLE_VALUES['WHEEL_NAME']}")
+    assert box.cod_agent_calls() == ["--version", box.docs_import()]
+    assert list(box.home.iterdir()) == []
+    assert list(elsewhere.iterdir()) == []
+
+
+@needs_sh
+def test_shell_installer_finds_its_folder_from_a_relative_path_despite_cdpath(tmp_path: Path) -> None:
+    box = _sandbox(tmp_path, bundle_name="COD-Agent-2026.12.0")
+    decoy = box.root / "decoy"
+    (decoy / box.bundle.name).mkdir(parents=True)  # what `cd COD-Agent-2026.12.0` would find through CDPATH
+    env = {**box.env, "CDPATH": str(decoy)}
+
+    from_parent = _run_sh(box, f"{box.bundle.name}/install.sh", cwd=box.root, env=env)
+    from_inside = _run_sh(box, "install.sh", cwd=box.bundle, env=env)
+
+    for completed in (from_parent, from_inside):
+        assert completed.returncode == 0, completed.stderr
+    assert box.cod_agent_calls() == ["--version", box.docs_import()] * 2
+
+
+@needs_sh
+@pytest.mark.parametrize("case", ("no-docs", "import-fails"))
+def test_shell_installer_finishes_without_the_docs_index(tmp_path: Path, case: str) -> None:
+    box = _sandbox(tmp_path, docs=case != "no-docs")
+    env = {**box.env, "FAKE_DOCS_EXIT": "1"}
+
+    completed = _run_sh(box, str(box.bundle / "install.sh"), cwd=box.root, env=env)
+
+    assert completed.returncode == 0, completed.stderr
+    assert "安装完成" in completed.stdout
+    if case == "no-docs":
+        assert "没有附带课程文档索引" in completed.stdout
+        assert box.cod_agent_calls() == ["--version"]
+    else:
+        assert "课程文档索引没有导入成功" in completed.stderr
+        assert box.cod_agent_calls() == ["--version", box.docs_import()]
+
+
+def _pwsh(box: _Sandbox, script: Path, *, cwd: Path, extra: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    pwsh_home = box.root / "pwsh-home"
+    env = {
+        **box.env,
+        "POWERSHELL_TELEMETRY_OPTOUT": "1",
+        "POWERSHELL_UPDATECHECK": "Off",
+        "PSModuleAnalysisCachePath": str(pwsh_home / "ModuleAnalysisCache"),
+        "XDG_CONFIG_HOME": str(pwsh_home / "config"),
+        "XDG_DATA_HOME": str(pwsh_home / "data"),
+        "XDG_CACHE_HOME": str(pwsh_home / "cache"),
+        **(extra or {}),
+    }
+    return subprocess.run(
+        [str(shutil.which("pwsh")), "-NoProfile", "-NonInteractive", "-File", str(script)],
+        cwd=cwd,
         env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=120,
+        timeout=180,
         check=False,
     )
 
-    assert completed.returncode == 1, completed.stdout + completed.stderr
-    assert "文件校验失败" in completed.stderr
-    assert not (box.root / "uv-installer-ran").exists()
-    assert not {"python", "tool"} & set(box.uv_commands())
-    assert list(box.home.iterdir()) == []
-    assert [path for path in box.cod_home.rglob("*") if not path.is_dir()] == []
 
-
-@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="needs a POSIX shell")
-def test_shell_installer_installs_in_a_utf8_locale(tmp_path: Path) -> None:
+@needs_pwsh
+def test_powershell_installer_installs_from_its_own_folder_and_imports_the_docs(tmp_path: Path) -> None:
     box = _sandbox(tmp_path)
+    elsewhere = box.root / "elsewhere"
+    elsewhere.mkdir()
 
-    completed = subprocess.run(
-        ["sh", str(box.shell_installer())],
-        cwd=box.root,
-        env=box.env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-        check=False,
-    )
+    completed = _pwsh(box, box.bundle / "install.ps1", cwd=elsewhere)
 
-    assert completed.returncode == 0, completed.stderr
-    assert "自检通过：COD-Agent fake" in completed.stdout
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 0, output
+    assert "校验通过：constraints.txt" in output
+    assert "自检通过：COD-Agent fake" in output
+    assert "安装包文件夹现在可以删除。" in output
     assert box.uv_commands() == ["--version", "python", "python", "tool", "tool"]
-    assert sorted(path.name for path in box.release_cache.iterdir()) == [
-        SAMPLE_VALUES["WHEEL_NAME"],
-        "constraints.txt",
-    ]
-    assert list(box.home.iterdir()) == []
+    assert box.cod_agent_calls() == ["--version", box.docs_import()]
+    assert list(elsewhere.iterdir()) == []
 
 
-@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="needs a POSIX shell")
-def test_two_shell_installers_started_together_both_finish(tmp_path: Path) -> None:
+@needs_pwsh
+@pytest.mark.parametrize("case", ("damaged-wheel", "missing-folder"))
+def test_powershell_installer_stops_on_a_damaged_bundle_before_running_uv(tmp_path: Path, case: str) -> None:
     box = _sandbox(tmp_path)
-    pause = box.root / "pause"
-    pause.mkdir()
-    env = {**box.env, "FAKE_CURL_PAUSE_DIR": str(pause)}
-    script = box.shell_installer()
+    extra: dict[str, str] = {}
+    if case == "damaged-wheel":
+        (box.bundle / SAMPLE_VALUES["WHEEL_NAME"]).write_bytes(b"cut off by an interrupted download\n")
+        expected = "文件校验失败：agent_libos-1.6.0-py3-none-any.whl"
+    else:
+        extra["COD_AGENT_BUNDLE_DIR"] = str(box.root / "not-extracted")
+        expected = "找不到安装包所在的文件夹"
 
-    def start() -> subprocess.Popen[str]:
-        return subprocess.Popen(
-            ["sh", str(script)],
-            cwd=box.root,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-
-    first = start()
-    _wait_for_file(pause / "first-half", first)
-    second = start()
-    _wait_for_file(pause / "second-half", second)
-    _, first_errors = first.communicate(timeout=120)
-    (pause / "first-exited").touch()
-    _, second_errors = second.communicate(timeout=120)
-
-    assert first.returncode == 0, first_errors
-    assert second.returncode == 0, second_errors
-    assert sorted(path.name for path in box.release_cache.iterdir()) == [
-        SAMPLE_VALUES["WHEEL_NAME"],
-        "constraints.txt",
-    ]
-    assert (box.release_cache / SAMPLE_VALUES["WHEEL_NAME"]).read_bytes() == _RELEASED_WHEEL
-
-
-@contextlib.contextmanager
-def _http_server(directory: Path) -> Iterator[str]:
-    class QuietHandler(http.server.SimpleHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
-
-    server = http.server.ThreadingHTTPServer(
-        ("127.0.0.1", 0), functools.partial(QuietHandler, directory=str(directory))
-    )
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_address[1]}"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=10)
-
-
-@pytest.mark.skipif(
-    os.name == "nt" or shutil.which("pwsh") is None, reason="needs PowerShell 7 (pwsh) on macOS or Linux"
-)
-@pytest.mark.parametrize("uv_version", ("0.13.10", "0.1.0"), ids=("uv-ready", "uv-too-old"))
-def test_powershell_installer_rejects_a_bad_download_before_installing_uv_or_python(
-    tmp_path: Path, uv_version: str
-) -> None:
-    box = _sandbox(tmp_path, uv_version=uv_version)
-    (box.served / SAMPLE_VALUES["WHEEL_NAME"]).write_bytes(b"replaced by a caching proxy\n")
-    script = box.root / "install.ps1"
-    script.write_bytes(render_install_ps1(PS1_TEMPLATE, box.values()).encode("ascii"))
-    pwsh_home = tmp_path / "pwsh-home"
-
-    with _http_server(box.served) as base_url:
-        completed = subprocess.run(
-            [str(shutil.which("pwsh")), "-NoProfile", "-NonInteractive", "-File", str(script)],
-            cwd=box.root,
-            env={
-                **box.env,
-                "COD_AGENT_BASE_URL": base_url,
-                "POWERSHELL_TELEMETRY_OPTOUT": "1",
-                "POWERSHELL_UPDATECHECK": "Off",
-                "XDG_CONFIG_HOME": str(pwsh_home / "config"),
-                "XDG_DATA_HOME": str(pwsh_home / "data"),
-                "XDG_CACHE_HOME": str(pwsh_home / "cache"),
-            },
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
-            check=False,
-        )
+    completed = _pwsh(box, box.bundle / "install.ps1", cwd=box.root, extra=extra)
 
     output = completed.stdout + completed.stderr
     assert completed.returncode != 0, output
-    assert "文件校验失败" in output
-    assert not {"python", "tool"} & set(box.uv_commands())
-    assert [path for path in box.cod_home.rglob("*") if not path.is_dir()] == []
+    assert expected in output
+    assert "全部解压缩" in output
+    assert box.uv_commands() == []
+    assert box.cod_agent_calls() == []
+    assert box.written_files() == []
+
+
+@needs_pwsh
+def test_unrendered_powershell_template_refuses_to_run(tmp_path: Path) -> None:
+    box = _sandbox(tmp_path)
+
+    completed = _pwsh(box, ROOT / "install" / "install.ps1", cwd=box.root)
+
+    assert completed.returncode != 0
+    assert "模板" in completed.stdout + completed.stderr
+    assert box.uv_commands() == []
 
 
 # ---------------------------------------------------------------------------
@@ -838,6 +727,51 @@ def test_platform_check_covers_every_student_platform_with_binary_wheels(tmp_pat
 
 
 # ---------------------------------------------------------------------------
+# Course docs index for the bundle
+
+
+def test_load_docs_file_validates_the_index_and_records_its_time(tmp_path: Path) -> None:
+    saved = tmp_path / "search_index.json"
+    shutil.copyfile(DOCS_JSON, saved)
+    os.utime(saved, (1_764_547_200, 1_764_547_200))  # 2025-12-01T00:00:00Z
+
+    docs = release.load_docs_file(saved)
+
+    assert docs.body == DOCS_JSON.read_bytes()
+    assert docs.source["sha256"] == hashlib.sha256(docs.body).hexdigest()
+    assert (docs.source["pages"], docs.source["sections"], docs.source["bytes"]) == (9, 19, len(docs.body))
+    assert docs.source["fetched_at"] == "2025-12-01T00:00:00+00:00"
+    assert docs.source["source_url"] == docs_index.DEFAULT_URL
+    assert docs.source["etag"] is None
+    assert docs.source["notice"] == docs_index.DOCS_NOTICE_ZH
+
+
+def test_load_docs_file_refuses_files_that_are_not_a_search_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    page = tmp_path / "login.html"
+    page.write_text("<html>proxy login</html>", encoding="utf-8")
+
+    with pytest.raises(ReleaseError, match="not a MkDocs search index"):
+        release.load_docs_file(page)
+    with pytest.raises(ReleaseError, match="cannot read"):
+        release.load_docs_file(tmp_path / "missing.json")
+    monkeypatch.setattr(docs_index, "MAX_INDEX_BYTES", 100)
+    with pytest.raises(ReleaseError, match="larger than"):
+        release.load_docs_file(DOCS_JSON)
+
+
+def test_fetch_docs_explains_the_offline_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unreachable(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("network error: ConnectError")
+
+    monkeypatch.setattr(docs_index, "fetch_search_index", unreachable)
+
+    with pytest.raises(ReleaseError, match="--docs-index FILE or --no-docs"):
+        release.fetch_docs()
+
+
+# ---------------------------------------------------------------------------
 # Versions and output
 
 
@@ -883,65 +817,153 @@ def test_prepare_output_dir_requires_a_new_or_empty_folder_outside_the_repositor
         prepare_output_dir(ROOT)
 
 
-def test_write_release_records_digests_and_bakes_them_into_the_installers(tmp_path: Path) -> None:
+def _write_sample_bundle(tmp_path: Path, docs: BundleDocs | None) -> tuple[Path, dict[str, object]]:
     wheel = _fake_wheel(tmp_path)
     constraints = tmp_path / "constraints.txt"
-    constraints.write_text("pyyaml==6.0.3\n    # via agent-libos\nrich==15.0.0 ; python_version >= '3.11'\n", encoding="utf-8")
+    constraints.write_text("pyyaml==6.0.3\n    # via agent-libos\nrich==15.0.0 ; python_version >= '3.11'\n",
+                           encoding="utf-8")
     out = prepare_output_dir(tmp_path / "out")
-
-    manifest = write_release(
-        out,
+    bundle = out / release.bundle_name("2026.12.0")
+    manifest = write_bundle(
+        bundle,
         wheel=wheel,
         constraints=constraints,
         sh_template=SH_TEMPLATE,
         ps1_template=PS1_TEMPLATE,
+        cmd_template=CMD_TEMPLATE,
+        readme_template=README_TEMPLATE,
+        student_guide=STUDENT_GUIDE,
+        docs=docs,
         product_version="2026.12.0",
         dist_name="agent-libos",
         dist_version="1.6.0",
-        base_url="https://lab.example.edu.cn/cod-agent/releases/2026.12.0",
         git=GitState("0" * 40, False),
         build_info={"uv": "uv 0.13.10", "wheel_contract": "passed"},
-        created_at=datetime(2026, 12, 3, 8, 0, tzinfo=timezone.utc),
+        created_at=CREATED_AT,
     )
+    return bundle, manifest
 
-    names = sorted(path.name for path in out.iterdir())
-    assert names == sorted(
-        [wheel.name, "constraints.txt", "install.sh", "install.ps1", "release.json", "SHA256SUMS"]
-    )
-    wheel_sha256 = _sha256(out / wheel.name)
-    constraints_sha256 = _sha256(out / "constraints.txt")
-    assert manifest == json.loads((out / "release.json").read_text(encoding="utf-8"))
-    assert manifest["schema"] == "cod-agent-release/1"
+
+def _relative_files(bundle: Path) -> set[str]:
+    return {path.relative_to(bundle).as_posix() for path in bundle.rglob("*") if path.is_file()}
+
+
+def test_write_bundle_records_digests_and_bakes_them_into_the_installers(tmp_path: Path) -> None:
+    docs = release.load_docs_file(DOCS_JSON)
+
+    bundle, manifest = _write_sample_bundle(tmp_path, docs)
+
+    wheel_name = SAMPLE_VALUES["WHEEL_NAME"]
+    assert bundle.name == "COD-Agent-2026.12.0"
+    assert _relative_files(bundle) == {
+        wheel_name, "constraints.txt", "install.sh", "install.ps1", "install.cmd", "README.txt",
+        "student-guide.md", "course-docs/search_index.json", "course-docs/source.json", "release.json", "SHA256SUMS",
+    }
+    wheel_sha256 = _sha256(bundle / wheel_name)
+    constraints_sha256 = _sha256(bundle / "constraints.txt")
+    assert manifest == json.loads((bundle / "release.json").read_text(encoding="utf-8"))
+    assert manifest["schema"] == "cod-agent-release/2"
+    assert manifest["bundle"] == "COD-Agent-2026.12.0"
     assert manifest["version"] == "2026.12.0"
     assert manifest["agent_libos_version"] == "1.6.0"
     assert manifest["created_at"] == "2026-12-03T08:00:00Z"
-    assert manifest["git_commit"] == "0" * 40
-    assert manifest["git_dirty"] is False
-    assert manifest["wheel"] == wheel.name
+    assert (manifest["git_commit"], manifest["git_dirty"]) == ("0" * 40, False)
+    assert manifest["wheel"] == wheel_name
     assert manifest["wheel_sha256"] == wheel_sha256
     assert manifest["constraints_sha256"] == constraints_sha256
     assert manifest["constraints_pins"] == 2
-    assert manifest["install"]["tool_name"] == "agent-libos"
-    assert manifest["install"]["console_script"] == "cod-agent"
-    assert manifest["install"]["extras"] == []
-    assert {entry["name"]: entry["sha256"] for entry in manifest["files"]} == {
-        name: _sha256(out / name) for name in (wheel.name, "constraints.txt", "install.sh", "install.ps1")
+    assert manifest["install"]["tool_name"] == "agent-libos"  # type: ignore[index]
+    assert manifest["install"]["console_script"] == "cod-agent"  # type: ignore[index]
+    assert manifest["install"]["extras"] == []  # type: ignore[index]
+    assert manifest["course_docs"] == {
+        "source_url": docs_index.DEFAULT_URL, "fetched_at": docs.source["fetched_at"], "etag": None,
+        "last_modified": None, "bytes": len(docs.body), "sha256": _sha256(DOCS_JSON), "pages": 9, "sections": 19,
     }
+    files = {entry["name"]: entry for entry in manifest["files"]}  # type: ignore[attr-defined]
+    assert set(files) == _relative_files(bundle) - {"release.json", "SHA256SUMS"}
+    assert {name: entry["sha256"] for name, entry in files.items()} == {
+        name: _sha256(bundle / name) for name in files
+    }
+    assert files["install.cmd"]["role"] == "installer-windows-entry"
+    assert files["course-docs/search_index.json"]["role"] == "course-docs-index"
 
-    checksums = (out / "SHA256SUMS").read_text(encoding="ascii").splitlines()
+    checksums = (bundle / "SHA256SUMS").read_text(encoding="ascii").splitlines()
     assert checksums == sorted(checksums, key=lambda line: line.split("  ", 1)[1])
     assert {line.split("  ", 1)[1]: line.split("  ", 1)[0] for line in checksums} == {
-        name: _sha256(out / name) for name in names if name != "SHA256SUMS"
+        name: _sha256(bundle / name) for name in _relative_files(bundle) - {"SHA256SUMS"}
     }
 
-    script = (out / "install.sh").read_text(encoding="utf-8")
-    powershell_bytes = (out / "install.ps1").read_bytes()
+    script = (bundle / "install.sh").read_text(encoding="utf-8")
+    powershell = (bundle / "install.ps1").read_bytes()
+    cmd = (bundle / "install.cmd").read_bytes()
+    readme = (bundle / "README.txt").read_bytes()
     assert f"WHEEL_SHA256='{wheel_sha256}'" in script
     assert f"CONSTRAINTS_SHA256='{constraints_sha256}'" in script
-    assert f"$WheelSha256 = '{wheel_sha256}'".encode("ascii") in powershell_bytes
-    assert powershell_bytes.isascii()
+    assert f"$WheelSha256 = '{wheel_sha256}'".encode("ascii") in powershell
+    assert powershell.isascii() and cmd.isascii()
+    assert b"\n" not in cmd.replace(b"\r\n", b"")
+    assert readme.startswith(b"\xef\xbb\xbf")
+    assert docs_index.DOCS_NOTICE_ZH in readme.decode("utf-8-sig")
+    assert (bundle / "student-guide.md").read_text(encoding="utf-8") == STUDENT_GUIDE.replace("\r\n", "\n")
+    assert json.loads((bundle / "course-docs" / "source.json").read_text(encoding="utf-8")) == docs.source
+    assert (bundle / "course-docs" / "search_index.json").read_bytes() == DOCS_JSON.read_bytes()
     if os.name != "nt":
-        assert (out / "install.sh").stat().st_mode & stat.S_IXUSR
+        assert (bundle / "install.sh").stat().st_mode & stat.S_IXUSR
+
+
+def test_bundled_docs_import_with_their_recorded_download_time(tmp_path: Path) -> None:
+    docs = release.load_docs_file(DOCS_JSON)
+    bundle, _ = _write_sample_bundle(tmp_path, docs)
+    index = DocsIndex(tmp_path / "cache", cards=KnowledgeBase(tmp_path / "no-cards"))
+
+    result = index.import_bundle(bundle / "course-docs")
+
+    assert result.ok and result.changed and (result.pages, result.sections) == (9, 19)
+    assert index.status().fetched_at == docs.source["fetched_at"]
+
+
+def test_write_bundle_without_docs_leaves_out_the_folder_and_its_readme_section(tmp_path: Path) -> None:
+    bundle, manifest = _write_sample_bundle(tmp_path, None)
+
+    assert not (bundle / "course-docs").exists()
+    assert manifest["course_docs"] is None
+    readme = (bundle / "README.txt").read_bytes().decode("utf-8-sig")
+    assert "course-docs" not in readme and "课程文档索引" not in readme
+
+
+def test_write_bundle_refuses_docs_that_do_not_match_their_record(tmp_path: Path) -> None:
+    docs = release.load_docs_file(DOCS_JSON)
+
+    with pytest.raises(ReleaseError, match="does not match its source record"):
+        _write_sample_bundle(tmp_path, BundleDocs(docs.body + b" ", docs.source))
+
+
+def test_write_zip_keeps_one_folder_ascii_names_and_the_executable_bit(tmp_path: Path) -> None:
+    bundle, _ = _write_sample_bundle(tmp_path, release.load_docs_file(DOCS_JSON))
+
+    archive = write_zip(bundle, tmp_path / "out" / "COD-Agent-2026.12.0.zip", created_at=CREATED_AT)
+
+    with zipfile.ZipFile(archive) as opened:
+        infos = opened.infolist()
+        assert infos[0].filename == "COD-Agent-2026.12.0/"
+        assert all(info.filename.startswith("COD-Agent-2026.12.0/") and info.filename.isascii() for info in infos)
+        assert all(info.date_time == (2026, 12, 3, 8, 0, 0) and info.create_system == 3 for info in infos)
+        files = {info.filename.split("/", 1)[1]: info for info in infos if not info.is_dir()}
+        assert set(files) == _relative_files(bundle)
+        for name, info in files.items():
+            assert opened.read(info) == (bundle / name).read_bytes()
+            mode = stat.S_IMODE(info.external_attr >> 16)
+            assert mode == (0o755 if name == "install.sh" else 0o644), name
+        folders = [info for info in infos if info.is_dir()]
+        assert {info.filename for info in folders} == {"COD-Agent-2026.12.0/", "COD-Agent-2026.12.0/course-docs/"}
+        assert all(info.external_attr == (0o40755 << 16) | 0x10 for info in folders)
+    (bundle / "说明.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(ReleaseError, match="ASCII"):
+        write_zip(bundle, tmp_path / "other.zip", created_at=CREATED_AT)
+
+
+# ---------------------------------------------------------------------------
+# main
 
 
 def test_main_refuses_a_dirty_tree_before_creating_the_output(
@@ -950,18 +972,65 @@ def test_main_refuses_a_dirty_tree_before_creating_the_output(
     monkeypatch.setattr(release, "git_state", lambda root, runner=None: GitState("0" * 40, True))
     out = tmp_path / "out"
 
-    code = release.main(["--base-url", "https://lab.example.edu.cn/cod-agent/2026.12.0", "--out", str(out)])
+    code = release.main(["--out", str(out), "--no-docs"])
 
     assert code == 1
     assert "--allow-dirty" in capsys.readouterr().err
     assert not out.exists()
 
 
-def test_main_rejects_a_plain_http_release_url(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_main_takes_either_a_saved_docs_index_or_none(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        release.main(["--out", str(tmp_path / "out"), "--no-docs", "--docs-index", str(DOCS_JSON)])
+
+    assert stopped.value.code == 2
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("docs_mode", ("download", "file", "none"))
+def test_main_writes_the_bundle_and_its_zip(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], docs_mode: str
+) -> None:
+    product_version, _, dist_version = read_versions(ROOT)
+    downloads: list[str] = []
+
+    def fake_fetch(timeout: float = 60.0) -> BundleDocs:
+        downloads.append("course site")
+        return release.load_docs_file(DOCS_JSON)
+
+    def fake_constraints(uv: str, root: Path, work: Path, runner: object = None) -> Path:
+        target = work / "constraints.txt"
+        target.write_text("pyyaml==6.0.3\n", encoding="utf-8")
+        return target
+
+    monkeypatch.setattr(release, "git_state", lambda root, runner=None: GitState("0" * 40, False))
+    monkeypatch.setattr(release, "find_uv", lambda explicit: "uv")
+    monkeypatch.setattr(release, "check_knowledge", lambda root, runner=None: "ok")
+    monkeypatch.setattr(release, "fetch_docs", fake_fetch)
+    monkeypatch.setattr(
+        release, "build_wheel",
+        lambda uv, root, work, runner=None: _fake_wheel(work, product_version=product_version,
+                                                        dist_version=dist_version),
+    )
+    monkeypatch.setattr(release, "export_constraints", fake_constraints)
+    monkeypatch.setattr(release, "_run", lambda command, cwd, env=None: "uv 0.13.10 (fake)\n")
     out = tmp_path / "out"
+    arguments = ["--out", str(out), "--skip-wheel-contract"]
+    if docs_mode == "file":
+        arguments += ["--docs-index", str(DOCS_JSON)]
+    elif docs_mode == "none":
+        arguments.append("--no-docs")
 
-    code = release.main(["--base-url", "http://lab.example.edu.cn/cod-agent", "--out", str(out)])
+    code = release.main(arguments)
 
-    assert code == 1
-    assert "https" in capsys.readouterr().err
-    assert not out.exists()
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    name = f"COD-Agent-{product_version}"
+    assert sorted(path.name for path in out.iterdir()) == [name, f"{name}.zip"]
+    with zipfile.ZipFile(out / f"{name}.zip") as archive:
+        names = set(archive.namelist())
+    assert f"{name}/install.cmd" in names and f"{name}/README.txt" in names
+    assert (f"{name}/course-docs/search_index.json" in names) is (docs_mode != "none")
+    assert downloads == (["course site"] if docs_mode == "download" else [])
+    assert f"Upload {out / f'{name}.zip'}" in captured.out
+    assert ("no course docs index" in captured.out) is (docs_mode == "none")

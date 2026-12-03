@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from cod_agent.paths import user_config_dir
-from cod_agent.providers import DEFAULT_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW, valid_base_url
+from cod_agent.providers import DEFAULT_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW, valid_base_url
 
 SETTINGS_FILE = "settings.json"
 CREDENTIALS_FILE = "credentials.json"
@@ -28,6 +28,7 @@ SETTINGS_VERSION = 1
 
 @dataclass(frozen=True)
 class ModelSettings:
+    # The service's key slot (``providers.service_id``: host[:port] of base_url).
     provider: str
     base_url: str
     model: str
@@ -35,14 +36,16 @@ class ModelSettings:
     max_output_tokens: int = 8_192
 
     def validate(self) -> None:
-        if not self.provider or not self.model.strip():
+        if not self.provider:
+            raise ValueError("缺少服务标识")
+        if not self.model.strip():
             raise ValueError("模型名称不能为空")
         if not valid_base_url(self.base_url):
             raise ValueError("服务地址必须是 https:// 开头的网址（本机调试可用 http://127.0.0.1）")
-        if not MIN_CONTEXT_WINDOW <= self.context_window <= 2_000_000:
-            raise ValueError(f"上下文窗口应在 {MIN_CONTEXT_WINDOW} 到 2000000 之间（当前为 {self.context_window}；"
-                             "COD-Agent 的说明和工具描述就占约 2 万 token）")
-        # No upper bound: the configuration limits each answer to a quarter of the window.
+        if not MIN_CONTEXT_WINDOW <= self.context_window <= MAX_CONTEXT_WINDOW:
+            raise ValueError(f"上下文窗口应在 {MIN_CONTEXT_WINDOW} 到 {MAX_CONTEXT_WINDOW} 之间（当前为 "
+                             f"{self.context_window}；COD-Agent 的说明和工具描述就占约 2 万 token）")
+        # max_output_tokens has no upper bound: the configuration caps each answer at a quarter of the window.
         if self.max_output_tokens < 512:
             raise ValueError("单次输出上限不合理")
 
@@ -137,10 +140,24 @@ def load_api_key(provider: str) -> str | None:
     return key or None
 
 
+def api_key_problem(key: str) -> str | None:
+    """Why ``key`` cannot be an API key, or None."""
+    key = key.strip()
+    if not key:
+        return "API Key 不能为空"
+    if any(ch.isspace() for ch in key):
+        return "API Key 不能包含空格或换行"
+    if len(key) > 512:
+        return "API Key 太长（超过 512 个字符），可能粘贴了多余的内容"
+    if not key.isascii() or not key.isprintable():
+        return "API Key 只能包含英文字母、数字和符号"
+    return None
+
+
 def save_api_key(provider: str, key: str) -> Path:
     key = key.strip()
-    if not key or any(ch.isspace() for ch in key) or len(key) > 512:
-        raise ValueError("API Key 格式不正确（不能为空或包含空格）")
+    if problem := api_key_problem(key):
+        raise ValueError(problem)
     keys = _load_credentials()
     keys[provider] = key
     path = _config_dir() / CREDENTIALS_FILE

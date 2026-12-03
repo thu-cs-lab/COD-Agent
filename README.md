@@ -61,8 +61,8 @@ set of simulation and lint commands, cites the course documentation, and does
 not write lab deliverables. Every question and answer is recorded in
 `.cod-agent/ai-usage.jsonl`, and `/report` exports it for the lab report. See
 the [student guide](docs/cod-agent/student-guide.md) (Chinese) and the
-[TA guide](docs/cod-agent/ta-guide.md) for releases, the course model gateway
-preset and knowledge cards.
+[TA guide](docs/cod-agent/ta-guide.md) for the course-files
+installation bundle and the knowledge cards.
 
 ## 3 to 5 Minute Quick Start
 

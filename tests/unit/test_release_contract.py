@@ -1298,8 +1298,8 @@ def test_wheel_validation_accepts_the_course_product_package(tmp_path: Path) -> 
     (
         (frozenset({"cod_agent/cli.py"}), None, "missing required files"),
         (frozenset({"cod_agent/__init__.py"}), None, "missing required files"),
-        # The course model gateway preset; without it `cod-agent setup` silently drops the option.
-        (frozenset({"cod_agent/course.toml"}), None, "missing required files"),
+        # Read through importlib.resources; without it the tutor has no troubleshooting cards.
+        (frozenset({"cod_agent/knowledge/index.json"}), None, "missing required files"),
         (frozenset(), {"cod_agent_extra/__init__.py": b""}, "unexpected top-level path"),
         (frozenset(), {"tests/test_leak.py": b""}, "unexpected top-level path"),
     ),

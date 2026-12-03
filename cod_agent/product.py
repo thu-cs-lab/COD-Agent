@@ -240,9 +240,10 @@ class CodAgentProduct(WorkbenchProduct):
             return
         fetched = getattr(status, "fetched_at", None) if not isinstance(status, dict) else status.get("fetched_at")
         if fetched:
-            self._docs_status = f"Course docs index: downloaded {str(fetched)[:10]}; course_docs_search covers it."
+            self._docs_status = (f"Course docs index: cached (from the course site, {str(fetched)[:10]}); "
+                                 "course_docs_search covers it.")
         else:
-            self._docs_status = ("Course docs index: not downloaded; course_docs_search covers the packaged "
+            self._docs_status = ("Course docs index: not on this computer; course_docs_search covers the packaged "
                                  "troubleshooting cards only (the user can run /docs).")
 
     def run_command(self, ui: ProductUI, name: str, argument: str) -> None:

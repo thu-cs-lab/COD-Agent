@@ -60,8 +60,8 @@ def _docs_section() -> list[str]:
         return ["课程文档索引：不可用"]
     fetched = status.get("fetched_at") if isinstance(status, dict) else getattr(status, "fetched_at", None)
     if fetched:
-        return [f"课程文档索引：已下载（{str(fetched)[:16]}）"]
-    return ["课程文档索引：未下载（运行 cod-agent docs update，或在界面里输入 /docs）"]
+        return [f"课程文档索引：已缓存（{str(fetched)[:10]} 从课程网站获取）"]
+    return ["课程文档索引：未导入（重新运行安装包里的安装程序，或运行 cod-agent docs update，或在界面里输入 /docs）"]
 
 
 def run_doctor(workspace: Path, settings: Settings, *, live_model: bool = True) -> str:
@@ -76,8 +76,10 @@ def run_doctor(workspace: Path, settings: Settings, *, live_model: bool = True) 
     if settings.model is None:
         lines.append("  ✗ 尚未配置：运行 cod-agent setup")
     else:
-        key = load_api_key(settings.model.provider) or os.environ.get("COD_AGENT_API_KEY")
-        lines.append(f"  服务：{settings.model.provider} · 模型：{settings.model.model} · Key：{mask_key(key)}")
+        model = settings.model
+        key = load_api_key(model.provider) or os.environ.get("COD_AGENT_API_KEY")
+        lines.append(f"  服务地址：{model.base_url}")
+        lines.append(f"  模型：{model.model} · 上下文窗口：{model.context_window} · Key：{mask_key(key)}")
         if live_model:
             result = check_model(settings.model, key)
             lines.append(f"  {'✓' if result.ok else '✗'} {result.message}")

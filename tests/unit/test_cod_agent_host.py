@@ -20,7 +20,9 @@ from cod_agent import __version__
 from cod_agent.config import PROFILE_ID, TUTOR_IMAGE_ID, build_config, model_profile
 from cod_agent.labs import LAB_IDS, ProjectState, lab
 from cod_agent.modelcheck import ModelCheck
-from cod_agent.providers import MIN_CONTEXT_WINDOW, available_presets, course_preset, preset, valid_base_url
+from cod_agent.providers import (
+    DEFAULT_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW, parse_token_count, service_id, valid_base_url,
+)
 from cod_agent.settings import (
     KEY_ENV, ModelSettings, Settings, forget_api_key, load_api_key, load_settings, mask_key, save_api_key,
     save_settings,
@@ -32,13 +34,12 @@ from cod_agent.usage_log import append_turn, ensure_product_dir, export_markdown
 def _private_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "cod-home"
     monkeypatch.setenv("COD_AGENT_HOME", str(home))
-    monkeypatch.delenv("COD_AGENT_COURSE_FILE", raising=False)
     return home
 
 
 def _model(**overrides: object) -> ModelSettings:
-    values: dict[str, object] = {"provider": "deepseek", "base_url": "https://api.deepseek.com",
-                                 "model": "deepseek-chat", "context_window": 131_072}
+    values: dict[str, object] = {"provider": "api.example.com", "base_url": "https://api.example.com/v1",
+                                 "model": "example-chat", "context_window": 131_072}
     values.update(overrides)
     return ModelSettings(**values)  # type: ignore[arg-type]
 
@@ -46,23 +47,23 @@ def _model(**overrides: object) -> ModelSettings:
 def test_settings_round_trip_and_key_file_is_private(_private_home: Path) -> None:
     assert not load_settings().configured
     save_settings(Settings(model=_model(), language="zh"))
-    save_api_key("deepseek", "sk-test-0123456789")
+    save_api_key("api.example.com", "sk-test-0123456789")
     loaded = load_settings()
     assert loaded.model == _model()
     assert loaded.language == "zh"
-    assert load_api_key("deepseek") == "sk-test-0123456789"
+    assert load_api_key("api.example.com") == "sk-test-0123456789"
     credentials = _private_home / "config" / "credentials.json"
     assert "sk-test-0123456789" not in (_private_home / "config" / "settings.json").read_text(encoding="utf-8")
     if os.name == "posix":
         assert stat.S_IMODE(credentials.stat().st_mode) == 0o600
-    forget_api_key("deepseek")
-    assert load_api_key("deepseek") is None
+    forget_api_key("api.example.com")
+    assert load_api_key("api.example.com") is None
 
 
-@pytest.mark.parametrize("key", ["", "has space", "x" * 600])
+@pytest.mark.parametrize("key", ["", "has space", "two\nlines", "x" * 600, "sk-全角", "sk-\x07bell"])
 def test_invalid_api_keys_are_refused(key: str) -> None:
     with pytest.raises(ValueError):
-        save_api_key("deepseek", key)
+        save_api_key("api.example.com", key)
 
 
 def test_mask_key_never_reveals_the_middle() -> None:
@@ -72,38 +73,49 @@ def test_mask_key_never_reveals_the_middle() -> None:
 
 
 @pytest.mark.parametrize("url, ok", [
-    ("https://api.deepseek.com", True),
+    ("https://api.example.com", True),
     ("https://example.com/v1", True),
     ("http://127.0.0.1:8000/v1", True),
     ("http://example.com/v1", False),
     ("https://user:pass@example.com/v1", False),
     ("https://example.com/v1?key=1", False),
     ("ftp://example.com", False),
+    ("https://example.com:99999/v1", False),
 ])
 def test_base_url_validation(url: str, ok: bool) -> None:
     assert valid_base_url(url) is ok
 
 
-def test_course_gateway_preset_comes_first_when_configured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert course_preset() is None
-    assert available_presets()[0].id == "deepseek"
-    course = tmp_path / "course.toml"
-    course.write_text(
-        '[gateway]\nname = "课程网关"\nbase_url = "https://gateway.example.edu.cn/v1"\nmodel = "m1"\n'
-        'context_window = 32768\n', encoding="utf-8")
-    monkeypatch.setenv("COD_AGENT_COURSE_FILE", str(course))
-    gateway = course_preset()
-    assert gateway is not None and gateway.id == "course" and gateway.context_window == 32_768
-    assert available_presets()[0] == gateway
-    course.write_text('[gateway]\nbase_url = "http://gateway.example.edu.cn/v1"\nmodel = "m1"\n', encoding="utf-8")
-    assert course_preset() is None  # clear-text keys over the network are refused
+@pytest.mark.parametrize(("url", "slot"), [
+    ("https://API.Example.com/v1", "api.example.com"),
+    ("https://api.example.com:8443/v1/", "api.example.com:8443"),
+    ("http://127.0.0.1:8000/v1", "127.0.0.1:8000"),
+    ("http://[::1]:8000/v1", "[::1]:8000"),
+])
+def test_keys_are_stored_per_service_host(url: str, slot: str) -> None:
+    assert service_id(url) == slot
 
 
-def test_packaged_presets_are_well_formed() -> None:
-    for item in available_presets():
-        if item.id != "custom":
-            assert valid_base_url(item.base_url) and item.model
-    assert preset("custom") is not None and preset("custom").editable_url
+@pytest.mark.parametrize(("text", "tokens"), [
+    ("262144", 262_144), ("131,072", 131_072), ("128k", 128_000), ("128K", 128_000), ("1M", 1_000_000),
+    ("1.5m", 1_500_000), (" 64_000 ", 64_000), ("", None), ("abc", None), ("12.5", None), ("-1", None),
+    ("128kb", None),
+])
+def test_context_windows_accept_plain_and_k_m_counts(text: str, tokens: int | None) -> None:
+    assert parse_token_count(text) == tokens
+
+
+def test_no_provider_is_preset_and_the_default_window_is_256k() -> None:
+    from cod_agent import providers
+
+    assert DEFAULT_CONTEXT_WINDOW == 262_144
+    assert not hasattr(providers, "PRESETS")
+    # Nothing in the package names a provider's endpoint or a course gateway.
+    root = Path(providers.__file__).parent
+    sources = "\n".join(path.read_text(encoding="utf-8") for path in root.rglob("*.py"))
+    for needle in ("api.deepseek.com", "dashscope.aliyuncs.com", "open.bigmodel.cn", "siliconflow", "volces.com"):
+        assert needle not in sources
+    assert not (root / "course.toml").exists()
 
 
 def test_config_binds_tutor_image_and_single_profile() -> None:
@@ -126,7 +138,6 @@ def test_unconfigured_profile_points_at_no_provider() -> None:
     host = urlsplit(profile.base_url).hostname or ""
     # A reserved name that never resolves: nothing can reach a provider before setup.
     assert host.endswith(".invalid")
-    assert host not in {urlsplit(item.base_url).hostname for item in available_presets() if item.base_url}
     assert profile.api_key_env == KEY_ENV
 
 
@@ -163,18 +174,13 @@ def test_context_windows_too_small_for_the_tutor_are_refused_clearly(window: int
     _model(context_window=MIN_CONTEXT_WINDOW).validate()
 
 
-def test_course_gateway_with_a_small_window_fails_setup_with_a_clear_message(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_scripted_setup_with_a_small_window_fails_with_a_clear_message(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from cod_agent.cli import main
 
-    course = tmp_path / "course.toml"
-    course.write_text('[gateway]\nbase_url = "https://gateway.example.edu.cn/v1"\nmodel = "m1"\n'
-                      'context_window = 12288\n', encoding="utf-8")
-    monkeypatch.setenv("COD_AGENT_COURSE_FILE", str(course))
     monkeypatch.setenv("FIXTURE_KEY", "sk-fixture-000000")
-    gateway = course_preset()
-    assert gateway is not None and gateway.context_window == 12_288
-    assert main(["setup", "--provider", "course", "--key-env", "FIXTURE_KEY", "--no-test"]) == 2
+    assert main(["setup", "--base-url", "https://gateway.example.edu.cn/v1", "--model", "m1",
+                 "--context-window", "12k", "--key-env", "FIXTURE_KEY", "--no-test"]) == 2
     error = capsys.readouterr().err
     assert "上下文窗口" in error and str(MIN_CONTEXT_WINDOW) in error
     assert not load_settings().configured
@@ -207,23 +213,97 @@ def test_choosing_a_lab_keeps_the_product_folder_out_of_git(tmp_path: Path) -> N
     assert ".cod-agent" not in status
 
 
-def test_setup_wizard_shows_where_to_get_a_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                               capsys: pytest.CaptureFixture[str]) -> None:
+def _wizard(answers: list[str], key: str = "sk-test-0123456789",
+            check: ModelCheck = ModelCheck(True, "ok")) -> tuple[int, list[str], list[tuple[ModelSettings, str | None]]]:
     from cod_agent.wizard import interactive_setup
 
-    def run(choice: str) -> str:
-        answers = iter([choice, ""])
-        code = interactive_setup(ask=lambda _prompt: next(answers), ask_secret=lambda _prompt: "sk-test-0123456789",
-                                 test=lambda _model, _key: ModelCheck(True, "ok"))
-        assert code == 0
-        return capsys.readouterr().out
+    pending = iter(answers)
+    prompts: list[str] = []
+    tested: list[tuple[ModelSettings, str | None]] = []
 
-    assert "https://platform.deepseek.com" in run("1")
-    course = tmp_path / "course.toml"
-    course.write_text('[gateway]\nbase_url = "https://gateway.example.edu.cn/v1"\nmodel = "m1"\n'
-                      'homepage = "https://lab.example.edu.cn/keys"\n', encoding="utf-8")
-    monkeypatch.setenv("COD_AGENT_COURSE_FILE", str(course))
-    assert "https://lab.example.edu.cn/keys" in run("1")
+    def ask(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(pending, "")
+
+    def test(model: ModelSettings, api_key: str | None) -> ModelCheck:
+        tested.append((model, api_key))
+        return check
+
+    code = interactive_setup(ask=ask, ask_secret=lambda _prompt: key, test=test)
+    return code, prompts, tested
+
+
+def test_setup_wizard_asks_for_the_service_and_defaults_to_a_256k_window(
+        capsys: pytest.CaptureFixture[str]) -> None:
+    code, prompts, tested = _wizard(["https://api.example.com/v1", "example-chat", ""])
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "课程不指定服务商" in out and "sk-test-0123456789" not in out
+    assert prompts[0].startswith("服务地址") and prompts[1].startswith("模型名称")
+    assert "[262144]" in prompts[2]
+    saved = load_settings().model
+    assert saved == ModelSettings(provider="api.example.com", base_url="https://api.example.com/v1",
+                                  model="example-chat", context_window=262_144)
+    assert tested == [(saved, "sk-test-0123456789")]
+    assert load_api_key("api.example.com") == "sk-test-0123456789"
+
+
+def test_setup_wizard_keeps_values_for_the_same_service_but_not_its_key_for_another(
+        capsys: pytest.CaptureFixture[str]) -> None:
+    assert _wizard(["https://api.example.com/v1", "example-chat", "128k"])[0] == 0
+    # Re-running setup: Enter keeps the address, model, window and stored key.
+    code, prompts, tested = _wizard(["", "", ""], key="")
+    assert code == 0
+    assert "[https://api.example.com/v1]" in prompts[0] and "[example-chat]" in prompts[1]
+    assert "[128000]" in prompts[2]
+    assert tested[0][1] == "sk-test-0123456789"
+    # Another host never receives the stored key.
+    capsys.readouterr()
+    code, prompts, tested = _wizard(["https://other.example.org/v1", "other-model", ""], key="")
+    assert code == 1 and tested == []
+    assert "没有输入 API Key" in capsys.readouterr().out
+    assert "[262144]" in prompts[2] and not prompts[1].endswith("[example-chat]：")
+    assert load_settings().model.base_url == "https://api.example.com/v1"
+
+
+@pytest.mark.parametrize(("answers", "message"), [
+    ([], "未做修改"),
+    (["https://api.example.com/v1", ""], "没有填写模型名称"),
+])
+def test_setup_wizard_stops_on_empty_answers_without_saving(
+        answers: list[str], message: str, capsys: pytest.CaptureFixture[str]) -> None:
+    # An empty answer (also EOF) ends setup instead of asking forever.
+    code, _prompts, tested = _wizard(answers)
+    assert code == 1 and tested == []
+    assert message in capsys.readouterr().out
+    assert not load_settings().configured
+
+
+def test_setup_wizard_reasks_bad_addresses_and_windows(capsys: pytest.CaptureFixture[str]) -> None:
+    code, prompts, _tested = _wizard([
+        "http://api.example.com/v1", "https://api.example.com/v1", "example-chat", "16k", "lots", "200000",
+    ])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "https://" in out and str(MIN_CONTEXT_WINDOW) in out
+    assert sum(prompt.startswith("服务地址") for prompt in prompts) == 2
+    assert sum(prompt.startswith("上下文窗口") for prompt in prompts) == 3
+    assert load_settings().model.context_window == 200_000
+
+
+def test_setup_wizard_refuses_a_malformed_key_before_testing(capsys: pytest.CaptureFixture[str]) -> None:
+    code, _prompts, tested = _wizard(["https://api.example.com/v1", "example-chat", ""], key="sk-有空格 的key")
+    assert code == 1 and tested == []
+    assert "未保存" in capsys.readouterr().out
+
+
+def test_setup_wizard_saves_a_failing_service_only_when_asked(capsys: pytest.CaptureFixture[str]) -> None:
+    failing = ModelCheck(False, "模型服务拒绝了 API Key")
+    assert _wizard(["https://api.example.com/v1", "example-chat", "", "n"], check=failing)[0] == 1
+    assert not load_settings().configured
+    assert _wizard(["https://api.example.com/v1", "example-chat", "", "y"], check=failing)[0] == 0
+    assert load_settings().configured
 
 
 def test_usage_log_appends_and_exports_markdown(tmp_path: Path) -> None:
@@ -261,12 +341,24 @@ def test_cli_scripted_setup_reads_key_from_environment(monkeypatch: pytest.Monke
     from cod_agent.cli import main
 
     monkeypatch.setenv("FIXTURE_KEY", "sk-fixture-000000")
-    assert main(["setup", "--provider", "deepseek", "--model", "deepseek-chat", "--key-env", "FIXTURE_KEY",
-                 "--no-test"]) == 0
+    assert main(["setup", "--base-url", "https://api.example.com/v1", "--model", "example-chat",
+                 "--context-window", "131072", "--key-env", "FIXTURE_KEY", "--no-test"]) == 0
     assert load_settings().model == _model(context_window=131_072)
-    assert load_api_key("deepseek") == "sk-fixture-000000"
+    assert load_api_key("api.example.com") == "sk-fixture-000000"
     assert "sk-fixture-000000" not in capsys.readouterr().out
-    assert main(["setup", "--provider", "nope", "--key-env", "FIXTURE_KEY", "--no-test"]) == 2
+    # Unset options keep the current values; only the model changes here.
+    assert main(["setup", "--model", "example-reasoner", "--no-test"]) == 0
+    assert load_settings().model == _model(model="example-reasoner")
+    # A new service starts from the default window and needs its own key.
+    monkeypatch.delenv("FIXTURE_KEY")
+    assert main(["setup", "--base-url", "https://other.example.org/v1", "--model", "m", "--no-test"]) == 2
+    assert "缺少 API Key" in capsys.readouterr().err
+    assert main(["setup", "--base-url", "https://other.example.org/v1", "--key-env", "FIXTURE_KEY"]) == 2
+    assert "FIXTURE_KEY" in capsys.readouterr().err
+    assert main(["setup", "--base-url", "http://other.example.org/v1", "--model", "m", "--no-test"]) == 2
+    with pytest.raises(SystemExit):
+        main(["setup", "--context-window", "lots"])
+    assert load_settings().model == _model(model="example-reasoner")
 
 
 @pytest.mark.skipif(importlib.util.find_spec("socksio") is not None, reason="httpx can use SOCKS with socksio")
@@ -291,8 +383,8 @@ def test_every_command_ignores_a_socks_proxy_before_its_first_request(
     monkeypatch.setattr(docs_index.DocsIndex, "update_with_progress", reached("docs", 0))
     monkeypatch.setattr(launcher, "run_workbench", reached("workbench", 0))
     monkeypatch.setenv("FIXTURE_KEY", "sk-fixture-000000")
-    for argv in (["setup", "--provider", "deepseek", "--key-env", "FIXTURE_KEY"], ["doctor"], ["docs", "update"],
-                 ["-C", str(tmp_path)]):
+    for argv in (["setup", "--base-url", "https://api.example.com/v1", "--model", "m", "--key-env", "FIXTURE_KEY"],
+                 ["doctor"], ["docs", "update"], ["-C", str(tmp_path)]):
         monkeypatch.setenv("all_proxy", "socks5://127.0.0.1:7890")
         monkeypatch.setenv("https_proxy", "http://127.0.0.1:7890")
         assert main(argv) == 0
@@ -324,10 +416,10 @@ def test_environment_key_is_kept_when_no_key_is_stored(monkeypatch: pytest.Monke
     monkeypatch.delenv(KEY_ENV, raising=False)
     launcher.prepare_environment(settings)
     assert os.environ[KEY_ENV] == "sk-from-environment-1"
-    save_api_key("deepseek", "sk-stored-0000000001")
+    save_api_key("api.example.com", "sk-stored-0000000001")
     launcher.prepare_environment(settings)
     assert os.environ[KEY_ENV] == "sk-stored-0000000001"
-    forget_api_key("deepseek")
+    forget_api_key("api.example.com")
     monkeypatch.setattr(launcher, "_KEY_AT_START", None)
     launcher.prepare_environment(settings)
     assert os.environ.get(KEY_ENV) is None

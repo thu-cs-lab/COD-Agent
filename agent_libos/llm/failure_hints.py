@@ -111,9 +111,12 @@ _GUIDANCE: Mapping[LLMFailureCategory, tuple[bool, str, str]] = {
     "context_length": (
         False,
         "对话内容超过了模型的上下文长度上限。请开始新的会话，或缩小问题范围"
-        "（例如只附上相关文件）。",
+        "（例如只附上相关文件）。如果模型配置的上下文窗口大于模型实际支持的长度，"
+        "也会出现这个错误，请按服务商文档改小。",
         "The conversation exceeds the model's context length. Start a new session "
-        "or narrow the request (for example attach only the relevant files).",
+        "or narrow the request (for example attach only the relevant files). A "
+        "configured context window larger than the model supports causes this too; "
+        "lower it to the provider's documented value.",
     ),
     "network": (
         True,

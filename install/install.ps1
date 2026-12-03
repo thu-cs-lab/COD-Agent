@@ -1,38 +1,44 @@
-# COD-Agent installer for Windows (Windows PowerShell 5.1 or PowerShell 7).
+# COD-Agent installer for Windows (Windows PowerShell 5.1 or PowerShell 7),
+# shipped in the course-files bundle.
 #
-# Students run the copy published with each release, for example:
+# Students download COD-Agent-<version>.zip from the course files, extract it
+# and double-click install.cmd, which runs this script with
 #
-#     powershell -ExecutionPolicy ByPass -c "irm https://lab.cs.tsinghua.edu.cn/cod-agent/install.ps1 | iex"
+#     powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
+#
+# (the same command works in a PowerShell window opened in the extracted
+# folder, with .\install.ps1).  README.txt in the bundle explains this.
 #
 # This repository file is a TEMPLATE.  scripts/build_cod_agent_release.py
-# fills in the placeholder values (release URL, file names, SHA-256 digests,
-# versions); an unrendered copy stops at the digest format check.
+# fills in the placeholder values (file names, SHA-256 digests, versions); an
+# unrendered copy stops at the digest format check.
 #
-# The published file is pure ASCII on purpose: Windows PowerShell 5.1 decodes
-# an `irm` download that carries no charset as ISO-8859-1, and reads a saved
+# The published file is pure ASCII on purpose: Windows PowerShell 5.1 reads a
 # .ps1 without a byte order mark in the ANSI code page, so UTF-8 text would be
-# garbled either way.  Chinese messages therefore live only between the
-# MESSAGES markers; the release build rewrites them as \uXXXX escapes that
-# [regex]::Unescape turns back into text at run time.  Message values must not
-# contain backslashes; pass paths through -f placeholders instead.
+# garbled.  Chinese messages therefore live only between the MESSAGES markers;
+# the release build rewrites them as \uXXXX escapes that [regex]::Unescape
+# turns back into text at run time.  Message values must not contain
+# backslashes; pass paths through -f placeholders instead.
 #
 # What it does (same steps as install.sh):
-#   1. downloads the wheel and constraints.txt and checks both SHA-256 digests
-#      before anything is installed, so a bad download changes nothing but the
-#      cache;
+#   1. checks the wheel and constraints.txt next to this script against the
+#      SHA-256 digests baked in at build time, so an incomplete download or
+#      extraction changes nothing;
 #   2. installs uv with the official installer if uv is missing or too old;
 #   3. installs a uv-managed CPython (3.12 on Windows on ARM, where PyYAML has
 #      no Python 3.11 wheels); the default index and Python downloads use the
 #      TUNA and NJU mirrors unless UV_DEFAULT_INDEX / UV_PYTHON_INSTALL_MIRROR
 #      are already set;
 #   4. runs `uv tool install --force` with the exported lock constraints, then
-#      `uv tool update-shell` so new terminals find `cod-agent`.
-# Re-running the script updates an existing installation.  Optional
-# environment variables are documented in install/README.md.
+#      `uv tool update-shell` so new terminals find `cod-agent`;
+#   5. imports the course docs index shipped in course-docs\ into the per-user
+#      cache (`cod-agent docs import`; the index is for internal course use).
+# Running the installer of a newer bundle updates an existing installation.
+# Optional environment variables are documented in install/README.md.
 #
 # Everything runs inside one script block, so variables and preferences do not
-# leak into the caller's session when the script is piped into iex, and a
-# failure is reported without closing that window.
+# leak into the caller's session when the script is dot-sourced or pasted, and
+# a failure is reported without closing that window.
 
 & {
     Set-StrictMode -Version 2.0
@@ -42,11 +48,11 @@
     $CodAgentVersion = '@@VERSION@@'
     $AgentLibosVersion = '@@AGENT_LIBOS_VERSION@@'
     $ToolName = '@@TOOL_NAME@@'
-    $ReleaseBaseUrl = '@@BASE_URL@@'
     $WheelName = '@@WHEEL_NAME@@'
     $WheelSha256 = '@@WHEEL_SHA256@@'
     $ConstraintsName = 'constraints.txt'
     $ConstraintsSha256 = '@@CONSTRAINTS_SHA256@@'
+    $DocsDirName = '@@DOCS_DIR@@'
     $DefaultPython = '@@PYTHON@@'
     $WindowsArm64Python = '@@PYTHON_WINDOWS_ARM64@@'
     $DefaultIndex = '@@DEFAULT_INDEX@@'
@@ -59,29 +65,31 @@
     $M = @{
         Banner = 'COD-Agent 计组实验排障助手 {0} 安装程序（Windows）'
         Step1 = '检查系统环境'
-        Step2 = '下载 COD-Agent {0} 并校验 SHA-256'
+        Step2 = '校验安装包里的文件（SHA-256）'
         Step3 = '准备 uv（Python 包和工具管理器）'
         Step4 = '准备 Python {0}（由 uv 管理，不改动系统里已有的 Python）'
         Step5 = '安装 COD-Agent（uv tool install）'
-        Template = '这是仓库里的安装脚本模板，不能直接运行。请使用课程网站发布的 install.ps1。'
+        Step6 = '导入课程文档索引'
+        Template = '这是仓库里的安装脚本模板，不能直接运行。请使用课程文件里发布的安装包。'
         OldPowerShell = '需要 Windows PowerShell 5.1 或更新版本，当前版本是 {0}。'
-        SystemInfo = '系统：{0}；下载目录：{1}'
+        SystemInfo = '系统：{0}；安装包：{1}'
+        NoBundleDir = '找不到安装包所在的文件夹：{0}'
+        BundleMissing = '没有在 {0} 找到 {1}。'
+        BundleMismatch = '文件校验失败：{0}。期望的 SHA-256 是 {1}，实际是 {2}。'
+        BundleHint = '安装包可能没有下载完整或没有完整解压。请从课程文件重新下载压缩包，完整解压（右键 → 全部解压缩）后，再双击解压出的文件夹里的 install.cmd。'
+        BundleVerified = '校验通过：{0}'
         NonAsciiHome = '提示：用户目录 {0} 含有中文、空格或其他特殊字符。COD-Agent 可以正常安装，但 Vivado 等工具在这类路径下容易出错；实验仓库请放在纯英文路径下，例如 {1}。'
         UvFound = '使用已安装的 uv {0}：{1}'
         UvTooOld = '已安装的 uv {0} 太旧（需要 >= {1}），将安装新版 uv。'
-        UvMissing = '没有找到 uv，将用官方安装程序安装。'
+        UvMissing = '没有找到 uv，将用官方安装程序安装（需要联网）。'
         InstallingUv = '下载并运行 uv 安装程序：{0}'
-        UvInstallFailed = 'uv 安装失败（见上方输出）。也可以先手动安装 uv，例如 winget install --id=astral-sh.uv -e，或在已有 Python 时运行 pip install uv -i https://pypi.tuna.tsinghua.edu.cn/simple，然后重新运行安装命令。'
+        UvInstallFailed = 'uv 安装失败（见上方输出）。也可以先手动安装 uv，例如 winget install --id=astral-sh.uv -e，或在已有 Python 时运行 pip install uv -i https://pypi.tuna.tsinghua.edu.cn/simple，然后重新运行安装程序。'
         UvNotFound = 'uv 安装程序已运行，但找不到 uv 可执行文件。'
         UvInstalled = '已安装 uv {0}：{1}'
         UseShellInstaller = '这台电脑不是 Windows：请改用 install.sh 安装。'
         BadInstallerUrl = 'COD_AGENT_UV_INSTALLER_URL 含有不允许的字符：{0}'
         PythonMirrorRetry = '从镜像下载 Python 失败，改用 uv 的官方下载源重试。'
         PythonFailed = '下载 Python {0} 失败（见上方 uv 的输出）。'
-        AlreadyVerified = '已有校验通过的 {0}，跳过下载。'
-        Downloading = '下载 {0}'
-        DownloadFailed = '下载失败：{0}（{1}）'
-        ChecksumMismatch = '文件校验失败：{0}。期望的 SHA-256 是 {1}，实际是 {2}。下载可能被中断，或被代理、缓存替换。请稍后重新运行安装命令；如果一直失败，请联系助教。'
         InstallFailed = 'uv tool install 失败（见上方 uv 的输出）。'
         NoBinDir = '无法确定 uv 的可执行文件目录（uv tool dir --bin 失败）。'
         NoExecutable = '安装已完成，但没有找到 {0}。'
@@ -97,23 +105,26 @@
         Next2 = '  2. 进入你的实验仓库目录，例如：cd {0}（不要在用户目录里直接运行；仓库请放在纯英文路径下，不要放在 OneDrive 同步的文件夹里）。'
         Next3 = '  3. 第一次使用先配置模型服务和密钥：cod-agent setup'
         Next4 = '  4. 启动排障助手：cod-agent'
+        DocsFailed = '课程文档索引没有导入成功（见上方说明）。排障助手仍可使用；之后可以运行 cod-agent docs update 从课程网站下载。'
+        DocsAbsent = '这个安装包没有附带课程文档索引；之后可以运行 cod-agent docs update 从课程网站下载。'
         TerminalTip = '建议在 Windows Terminal（Windows 11 自带的“终端”）里使用；VS Code 内置终端会占用一部分快捷键。'
         Policy1 = 'COD-Agent 只帮你定位和解释问题，不会替你写实验代码；使用记录保存在实验仓库的'
         Policy2 = '.cod-agent/ai-usage.jsonl，写实验报告时可用 /report 导出。'
-        Update = '更新：以后重新运行同一条安装命令即可。'
+        BundleRemovable = '安装包文件夹现在可以删除。'
+        Update = '更新：从课程文件下载新版本的安装包，解压后双击新文件夹里的 install.cmd。'
         Uninstall1 = '卸载：uv tool uninstall {0}'
-        Uninstall2 = '      模型配置和密钥保存在 {0}，需要时手动删除；'
+        Uninstall2 = '      模型配置和密钥保存在 {0}，课程文档索引缓存在 {1}，需要时手动删除；'
         Uninstall3 = '      实验仓库里的 .cod-agent/ 目录可以在交完实验报告后删除。'
         Failed = '安装失败：{0}'
         FailedSummary = 'COD-Agent 安装失败，原因见上方说明。'
         NetworkHint = '如果是网络问题，可以检查：
   - 校园网和大多数家庭网络直连即可，不需要代理。如果开着 Clash 等代理软件，请先关闭
-    TUN/增强模式或 fake-ip 模式，或让 tsinghua.edu.cn、nju.edu.cn、astral.sh 走直连，
-    然后重新运行安装命令。
+    TUN/增强模式或 fake-ip 模式，或让 tsinghua.edu.cn、nju.edu.cn、astral.sh、github.com
+    走直连，然后重新运行安装程序。
   - 如果设置过 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY 环境变量，可以先在 PowerShell 里执行
     Remove-Item Env:HTTP_PROXY, Env:HTTPS_PROXY, Env:ALL_PROXY -ErrorAction SilentlyContinue
     再重试。
-  - 更多排查方法见《COD-Agent 学生使用手册》的“安装问题排查”一节。'
+  - 更多排查方法见安装包里 student-guide.md 的“安装问题排查”一节。'
     }
     # END COD-AGENT MESSAGES
     foreach ($key in @($M.Keys)) { $M[$key] = [regex]::Unescape([string]$M[$key]) }
@@ -136,7 +147,7 @@
 
     function Write-Step([int]$Number, [string]$Text) {
         Write-Host ''
-        Write-Host ('[{0}/5] {1}' -f $Number, $Text) -ForegroundColor Cyan
+        Write-Host ('[{0}/6] {1}' -f $Number, $Text) -ForegroundColor Cyan
     }
 
     function Test-Sha256Text([string]$Value) {
@@ -284,44 +295,31 @@
         if ($code -ne 0) { Exit-Install ($M.PythonFailed -f $Version) -Network }
     }
 
-    function Invoke-Download([string]$Url, [string]$Destination) {
-        $lastError = ''
-        for ($attempt = 1; $attempt -le 3; $attempt++) {
-            try {
-                Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Destination -TimeoutSec 300
-                return
-            } catch {
-                $lastError = $_.Exception.Message
-                if ($attempt -lt 3) { Start-Sleep -Seconds (2 * $attempt) }
-            }
-        }
-        Exit-Install ($M.DownloadFailed -f $Url, $lastError) -Network
+    function Exit-Bundle([string]$Message) {
+        Exit-Install ($Message + ' ' + $M.BundleHint)
     }
 
-    function Get-VerifiedFile([string]$Url, [string]$Destination, [string]$Expected) {
-        $leaf = Split-Path -Leaf $Destination
-        if ((Test-Path -LiteralPath $Destination -PathType Leaf) -and ((Get-Sha256 $Destination) -eq $Expected)) {
-            Write-Host ($M.AlreadyVerified -f $leaf)
-            return
+    function Test-BundleFile([string]$Path, [string]$Expected) {
+        $leaf = Split-Path -Leaf $Path
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+            Exit-Bundle ($M.BundleMissing -f (Split-Path -Parent $Path), $leaf)
         }
-        # One partial file per run: an installer started twice at once must not
-        # delete or move the other run's half-finished download.
-        $partial = $Destination + '.part.' + $PID
-        if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
-        Write-Host ($M.Downloading -f $Url)
-        try {
-            Invoke-Download $Url $partial
-        } catch {
-            Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
-            throw
+        $actual = Get-Sha256 $Path
+        if ($actual -ne $Expected) { Exit-Bundle ($M.BundleMismatch -f $leaf, $Expected, $actual) }
+        Write-Host ($M.BundleVerified -f $leaf)
+    }
+
+    function Get-BundleDirectory {
+        # install.cmd passes its folder; `-File install.ps1` sets $PSScriptRoot.
+        $candidates = @((Get-EnvValue 'COD_AGENT_BUNDLE_DIR'), $PSScriptRoot, (Get-Location).ProviderPath)
+        foreach ($candidate in $candidates) {
+            if ([string]::IsNullOrEmpty($candidate)) { continue }
+            # .NET calls below resolve relative paths against the process directory, not $PWD.
+            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($candidate)
+            if (-not (Test-Path -LiteralPath $full -PathType Container)) { Exit-Bundle ($M.NoBundleDir -f $full) }
+            return $full.TrimEnd([char[]]@('\', '/'))
         }
-        $actual = Get-Sha256 $partial
-        if ($actual -ne $Expected) {
-            Remove-Item -LiteralPath $partial -Force
-            Exit-Install ($M.ChecksumMismatch -f $leaf, $Expected, $actual) -Network
-        }
-        if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force }
-        Move-Item -LiteralPath $partial -Destination $Destination -Force
+        return (Get-Location).ProviderPath
     }
 
     function Install-CodAgent {
@@ -345,9 +343,7 @@
         if (-not $OnWindows -or -not $userHome) { $userHome = Get-EnvValue 'HOME' }
         if (-not $userHome) { $userHome = [Environment]::GetFolderPath('UserProfile') }
         $noModifyPath = @('1', 'true', 'yes') -contains [string](Get-EnvValue 'COD_AGENT_NO_MODIFY_PATH')
-        $baseUrl = Get-EnvValue 'COD_AGENT_BASE_URL'
-        if (-not $baseUrl) { $baseUrl = $ReleaseBaseUrl }
-        $baseUrl = $baseUrl.TrimEnd('/')
+        $bundleDir = Get-BundleDirectory
         $pythonVersion = Get-EnvValue 'COD_AGENT_PYTHON'
         if (-not $pythonVersion) {
             $pythonVersion = $DefaultPython
@@ -356,7 +352,6 @@
         }
         $codAgentHome = Get-EnvValue 'COD_AGENT_HOME'
         if ($codAgentHome) {
-            # .NET calls below resolve relative paths against the process directory, not $PWD.
             $codAgentHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($codAgentHome)
             $cacheRoot = Join-Path $codAgentHome 'cache'
             $configDir = Join-Path $codAgentHome 'config'
@@ -375,23 +370,20 @@
             $cacheRoot = Join-Path $xdgCache 'cod-agent'
             $configDir = Join-Path $xdgConfig 'cod-agent'
         }
-        $installRoot = Join-Path $cacheRoot 'install'
-        $releaseDir = Join-Path $installRoot $CodAgentVersion
         $osText = '{0} {1}' -f [Environment]::OSVersion.VersionString, $(if (Test-Arm64Windows) { 'ARM64' } else { '' })
-        Write-Host ($M.SystemInfo -f $osText.Trim(), $releaseDir)
+        Write-Host ($M.SystemInfo -f $osText.Trim(), $bundleDir)
         if ($userHome -match '[^\x21-\x7E]') {
             Write-Host ($M.NonAsciiHome -f $userHome, $ExampleLabPath) -ForegroundColor Yellow
         }
 
-        # ---- 2. download ---------------------------------------------------
-        # Verify first: a replaced or damaged download must stop the installer
-        # before it installs uv or Python or changes PATH.
-        Write-Step 2 ($M.Step2 -f $CodAgentVersion)
-        [void][IO.Directory]::CreateDirectory($releaseDir)
-        $wheelPath = Join-Path $releaseDir $WheelName
-        $constraintsPath = Join-Path $releaseDir $ConstraintsName
-        Get-VerifiedFile -Url ($baseUrl + '/' + $WheelName) -Destination $wheelPath -Expected $WheelSha256
-        Get-VerifiedFile -Url ($baseUrl + '/' + $ConstraintsName) -Destination $constraintsPath -Expected $ConstraintsSha256
+        # ---- 2. bundle files ----------------------------------------------
+        # Verify first: a damaged bundle must stop the installer before it
+        # installs uv or Python or changes PATH.
+        Write-Step 2 $M.Step2
+        $wheelPath = Join-Path $bundleDir $WheelName
+        $constraintsPath = Join-Path $bundleDir $ConstraintsName
+        Test-BundleFile -Path $wheelPath -Expected $WheelSha256
+        Test-BundleFile -Path $constraintsPath -Expected $ConstraintsSha256
 
         # ---- 3. uv ---------------------------------------------------------
         Write-Step 3 $M.Step3
@@ -465,7 +457,7 @@
             if ((Invoke-Tool $uv @('tool', 'update-shell')) -ne 0) {
                 Write-Host ($M.UpdateShellFailed -f $binDir) -ForegroundColor Yellow
             }
-            # Let `cod-agent` work in this window too when the script was piped into iex.
+            # Let `cod-agent` work in this window too when the script was run in an open PowerShell window.
             $sessionPath = [Environment]::GetEnvironmentVariable('PATH')
             $separator = [IO.Path]::PathSeparator
             if (-not (@($sessionPath -split [regex]::Escape([string]$separator)) -contains $binDir)) {
@@ -473,23 +465,21 @@
             }
         }
 
-        # Keep only this release's download; older releases are no longer referenced.
-        # Only files this script downloads are deleted, and a folder that still holds
-        # something else is kept.  Cleanup problems never fail an installation.
-        try {
-            foreach ($old in @(Get-ChildItem -LiteralPath $installRoot -Directory -ErrorAction SilentlyContinue)) {
-                if ($old.Name -eq $CodAgentVersion) { continue }
-                if (Test-Path -LiteralPath (Join-Path $old.FullName $ConstraintsName)) {
-                    Get-ChildItem -LiteralPath $old.FullName -File -ErrorAction SilentlyContinue |
-                        Where-Object { $_.Name -like '*.whl' -or $_.Name -like '*.part' -or $_.Name -like '*.part.*' -or $_.Name -eq $ConstraintsName } |
-                        Remove-Item -Force -ErrorAction SilentlyContinue
-                }
-                if (@(Get-ChildItem -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue).Count -eq 0) {
-                    Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
-                }
+        # ---- 6. course docs ------------------------------------------------
+        # Never fails the installation: the tutor works without the docs index.
+        Write-Step 6 $M.Step6
+        $docsDir = Join-Path $bundleDir $DocsDirName
+        if (Test-Path -LiteralPath (Join-Path $docsDir 'search_index.json') -PathType Leaf) {
+            $savedIoEncoding = [Environment]::GetEnvironmentVariable('PYTHONIOENCODING')
+            try {
+                [Environment]::SetEnvironmentVariable('PYTHONIOENCODING', 'utf-8')
+                $docsCode = Invoke-Tool $codAgentExe @('docs', 'import', $docsDir)
+            } finally {
+                [Environment]::SetEnvironmentVariable('PYTHONIOENCODING', $savedIoEncoding)
             }
-        } catch {
-            Write-Verbose ('old downloads were not removed: {0}' -f $_.Exception.Message)
+            if ($docsCode -ne 0) { Write-Host $M.DocsFailed -ForegroundColor Yellow }
+        } else {
+            Write-Host $M.DocsAbsent
         }
 
         Write-Host ''
@@ -506,9 +496,10 @@
         Write-Host $M.Policy1
         Write-Host $M.Policy2
         Write-Host ''
+        Write-Host $M.BundleRemovable
         Write-Host $M.Update
         Write-Host ($M.Uninstall1 -f $ToolName)
-        Write-Host ($M.Uninstall2 -f $configDir)
+        Write-Host ($M.Uninstall2 -f $configDir, $cacheRoot)
         Write-Host $M.Uninstall3
     }
 
@@ -543,8 +534,7 @@
         }
     }
     if ($failed) {
-        # A terminating error gives `powershell -c "irm ... | iex"` exit code 1, and only
-        # returns to the prompt when the script was piped into iex in an open window.
+        # A terminating error gives `powershell -File install.ps1` (and install.cmd) exit code 1.
         throw $M.FailedSummary
     }
 }

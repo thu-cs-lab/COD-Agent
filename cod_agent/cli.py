@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from cod_agent import PRODUCT_NAME, __version__
+from cod_agent.providers import DEFAULT_CONTEXT_WINDOW
 
 OUTPUT_ERRORS = "cod_agent_fallback"
 # Redirected output uses the ANSI code page.  The Chinese one (GBK) has no
@@ -61,11 +62,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--language", choices=("zh", "en"), help="界面语言（默认跟随系统）")
     sub = parser.add_subparsers(dest="command", metavar="命令")
 
-    setup = sub.add_parser("setup", help="配置模型服务和 API Key")
-    setup.add_argument("--provider", help="非交互模式：服务 id（deepseek、dashscope、zhipu、siliconflow、ark、custom、course）")
+    setup = sub.add_parser(
+        "setup", help="配置模型服务和 API Key",
+        description="配置模型服务（任何兼容 OpenAI Chat Completions 接口的服务）和 API Key。不带选项时逐项询问；"
+                    "给出下面任一选项时不询问，没给出的项沿用当前设置。")
+    setup.add_argument("--base-url", metavar="URL", help="服务地址（Base URL，通常以 /v1 结尾）")
     setup.add_argument("--model", help="模型名称")
-    setup.add_argument("--base-url", help="服务地址（custom 时必填）")
-    setup.add_argument("--context-window", type=int, help="上下文窗口 token 数")
+    setup.add_argument("--context-window", type=_token_count, metavar="N",
+                       help=f"上下文窗口 token 数，例如 131072 或 128k（默认 {DEFAULT_CONTEXT_WINDOW}）")
     setup.add_argument("--key-env", metavar="VAR", help="从该环境变量读取 API Key")
     setup.add_argument("--key-stdin", action="store_true", help="从标准输入读取 API Key")
     setup.add_argument("--no-test", action="store_true", help="保存前不测试连接")
@@ -74,22 +78,37 @@ def _parser() -> argparse.ArgumentParser:
     doctor.add_argument("--no-model", action="store_true", help="不发送测试请求")
 
     docs = sub.add_parser("docs", help="课程文档索引")
-    docs.add_argument("action", choices=("update", "status"), help="update 下载/更新，status 查看状态")
+    docs.add_argument("action", choices=("update", "status", "import"),
+                      help="update 从课程网站下载/更新，status 查看状态，import 导入安装包附带的索引")
+    docs.add_argument("path", nargs="?", help="import 时：安装包里的 course-docs 文件夹或 search_index.json")
 
     report = sub.add_parser("report", help="导出 AI 使用记录（Markdown，写实验报告用）")
     report.add_argument("--lab", help="只导出某个实验（如 lab3）")
     return parser
 
 
+def _token_count(text: str) -> int:
+    from cod_agent.providers import parse_token_count
+
+    value = parse_token_count(text)
+    if value is None:
+        raise argparse.ArgumentTypeError("应为整数，例如 131072 或 128k")
+    return value
+
+
 def _setup(args: argparse.Namespace) -> int:
     from cod_agent.wizard import interactive_setup, read_key_from, scripted_setup
 
-    if args.provider:
+    scripted = (args.base_url, args.model, args.context_window, args.key_env, args.key_stdin)
+    if any(value not in (None, False) for value in scripted):
         key = read_key_from(args.key_env, args.key_stdin)
-        return scripted_setup(args.provider, model=args.model, base_url=args.base_url,
-                              context_window=args.context_window, key=key, run_test=not args.no_test)
+        if args.key_env and not key:
+            print(f"环境变量 {args.key_env} 没有设置或为空。", file=sys.stderr)
+            return 2
+        return scripted_setup(base_url=args.base_url, model=args.model, context_window=args.context_window,
+                              key=key, run_test=not args.no_test)
     if not sys.stdin.isatty():
-        print("交互式设置需要在终端中运行；脚本中请使用 --provider 和 --key-stdin。", file=sys.stderr)
+        print("交互式设置需要在终端中运行；脚本中请使用 --base-url、--model 和 --key-stdin。", file=sys.stderr)
         return 2
     return interactive_setup()
 
@@ -108,6 +127,14 @@ def _docs(args: argparse.Namespace) -> int:
     index = DocsIndex()
     if args.action == "update":
         return index.update_with_progress(print)
+    if args.action == "import":
+        if not args.path:
+            print("用法：cod-agent docs import <安装包里的 course-docs 文件夹>", file=sys.stderr)
+            return 2
+        return index.import_with_progress(Path(args.path), print)
+    if args.path:
+        print(f"docs {args.action} 不接受路径参数。", file=sys.stderr)
+        return 2
     status = index.status()
     print(status.describe(chinese=True))
     print(f"缓存目录：{status.cache_dir}")

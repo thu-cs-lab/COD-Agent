@@ -1,20 +1,21 @@
-"""Build a COD-Agent release directory for the course download site.
+"""Build the COD-Agent installation bundle for the course files.
 
-Run it from a clean checkout of the repository (no network upload happens)::
+Run it from a clean checkout of the repository (nothing is uploaded)::
 
-    uv run python scripts/build_cod_agent_release.py \\
-        --base-url https://lab.cs.tsinghua.edu.cn/cod-agent/releases/2026.12.0 \\
-        --out /tmp/cod-agent-2026.12.0
+    uv run python scripts/build_cod_agent_release.py --out /tmp/cod-agent-2026.12.0
 
-``--base-url`` is the exact URL of the folder where the TA will host the
-output files.  The script builds the wheel with ``uv build --wheel`` into a
-temporary directory, exports ``constraints.txt`` from ``uv.lock`` (``uv export
---frozen --no-dev --no-emit-project --no-hashes``, no extras), renders
-``install/install.sh`` and ``install/install.ps1`` with the URL, file names,
-versions and SHA-256 digests baked in, and writes ``release.json`` plus
-``SHA256SUMS``.  Nothing is written inside the repository; ``--out`` must be a
-new or empty directory.  Upload is left to the TA (see
-docs/cod-agent/ta-guide.md).
+The output folder receives ``COD-Agent-<version>/`` and the same folder as
+``COD-Agent-<version>.zip``, which the TA uploads to the course files.  The
+script builds the wheel with ``uv build --wheel`` into a temporary directory,
+exports ``constraints.txt`` from ``uv.lock`` (``uv export --frozen --no-dev
+--no-emit-project --no-hashes``, no extras), renders ``install/install.sh``,
+``install/install.ps1`` and ``install/install.cmd`` with the file names,
+versions and SHA-256 digests baked in, adds ``README.txt`` and the student
+guide, downloads the course docs search index into ``course-docs/`` (for
+internal course use; ``--docs-index FILE`` uses a saved copy, ``--no-docs``
+leaves it out), and writes ``release.json`` plus ``SHA256SUMS``.  Nothing is
+written inside the repository; ``--out`` must be a new or empty directory.
+See docs/cod-agent/ta-guide.md.
 """
 
 from __future__ import annotations
@@ -36,13 +37,15 @@ import sys
 import tempfile
 import tomllib
 from typing import Any, Protocol
-from urllib.parse import urlsplit
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL_DIR = ROOT / "install"
 SH_TEMPLATE = INSTALL_DIR / "install.sh"
 PS1_TEMPLATE = INSTALL_DIR / "install.ps1"
+CMD_TEMPLATE = INSTALL_DIR / "install.cmd"
+README_TEMPLATE = INSTALL_DIR / "README.txt"
+STUDENT_GUIDE = ROOT / "docs" / "cod-agent" / "student-guide.md"
 
 PRODUCT_NAME = "COD-Agent"
 PRODUCT_PACKAGE = "cod_agent"
@@ -51,7 +54,13 @@ CONSOLE_TARGET = "cod_agent.cli:main"
 CONSTRAINTS_NAME = "constraints.txt"
 MANIFEST_NAME = "release.json"
 CHECKSUMS_NAME = "SHA256SUMS"
-MANIFEST_SCHEMA = "cod-agent-release/1"
+MANIFEST_SCHEMA = "cod-agent-release/2"
+README_NAME = "README.txt"
+STUDENT_GUIDE_NAME = "student-guide.md"
+# Must match cod_agent.docs_index.BUNDLE_DOCS_DIR / BUNDLE_INDEX_FILE / BUNDLE_SOURCE_FILE.
+DOCS_DIR = "course-docs"
+DOCS_INDEX_NAME = "search_index.json"
+DOCS_SOURCE_NAME = "source.json"
 
 # Interpreter pins for `uv tool install --managed-python --python ...`.  The wheel
 # requires >=3.11,<3.15; PyYAML has no cp311 win_arm64 wheel, so Windows on ARM
@@ -84,10 +93,10 @@ REQUIRED_PLACEHOLDERS = frozenset(
         "VERSION",
         "AGENT_LIBOS_VERSION",
         "TOOL_NAME",
-        "BASE_URL",
         "WHEEL_NAME",
         "WHEEL_SHA256",
         "CONSTRAINTS_SHA256",
+        "DOCS_DIR",
         "PYTHON",
         "DEFAULT_INDEX",
         "PYTHON_MIRROR",
@@ -100,12 +109,11 @@ _SAFE_VALUE = re.compile(r"[A-Za-z0-9._~:/%+-]+\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)*(?:[.+-][0-9A-Za-z.]+)?\Z")
 _WHEEL_NAME = re.compile(r"[A-Za-z0-9_.+-]+-py3-none-any\.whl\Z")
-_HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\Z")
-_URL_PATH = re.compile(r"[A-Za-z0-9._~/%+-]*\Z")
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
 PS_MESSAGES_BEGIN = "# BEGIN COD-AGENT MESSAGES"
 PS_MESSAGES_END = "# END COD-AGENT MESSAGES"
+CMD_MESSAGES_BEGIN = "rem BEGIN COD-AGENT MESSAGES"
+CMD_MESSAGES_END = "rem END COD-AGENT MESSAGES"
 
 # Index settings that change which registry uv resolves against.  The offline
 # lock-freshness check must see the project's own registry (the one recorded in
@@ -139,36 +147,6 @@ class Runner(Protocol):
 
 # --------------------------------------------------------------------------
 # Inputs
-
-
-def normalize_base_url(value: str) -> str:
-    """Return the release folder URL without a trailing slash, or raise."""
-
-    text = value.strip()
-    parts = urlsplit(text)
-    scheme = parts.scheme.lower()
-    host = parts.hostname or ""
-    if scheme not in {"https", "http"}:
-        raise ReleaseError("--base-url must start with https://")
-    if scheme == "http" and host not in _LOOPBACK_HOSTS:
-        raise ReleaseError("--base-url must use https:// (http:// is only for 127.0.0.1 tests)")
-    if parts.username is not None or parts.password is not None:
-        raise ReleaseError("--base-url must not contain credentials")
-    if parts.query or parts.fragment or "?" in text or "#" in text:
-        raise ReleaseError("--base-url must not contain a query or fragment")
-    if not _HOST.fullmatch(host):
-        raise ReleaseError(f"--base-url host is not a plain DNS name or IPv4 address: {host!r}")
-    try:
-        port = parts.port
-    except ValueError as exc:
-        raise ReleaseError("--base-url has an invalid port") from exc
-    path = parts.path.rstrip("/")
-    if not _URL_PATH.fullmatch(path) or any(
-        segment in {".", ".."} for segment in path.split("/")
-    ):
-        raise ReleaseError(f"--base-url path contains unsupported characters: {path!r}")
-    netloc = host if port is None else f"{host}:{port}"
-    return f"{scheme}://{netloc}{path}"
 
 
 def module_string_constant(path: Path, name: str) -> str:
@@ -476,25 +454,29 @@ def render_template(template: str, values: Mapping[str, str], *, name: str) -> s
     return rendered
 
 
-def escape_powershell_messages(text: str) -> str:
-    """Rewrite non-ASCII text in the messages block as \\uXXXX escapes.
+def _escape_message_block(text: str, begin_marker: str, end_marker: str, *, name: str,
+                          forbidden: str = "") -> str:
+    """Rewrite non-ASCII text between the markers as \\uXXXX escapes.
 
-    The template applies [regex]::Unescape to every message at run time, which
+    The installer applies [regex]::Unescape to the messages at run time, which
     restores the text, so the published script can be pure ASCII.
     """
 
-    begin = text.find(PS_MESSAGES_BEGIN)
-    end = text.find(PS_MESSAGES_END)
-    if begin < 0 or end < begin or text.count(PS_MESSAGES_BEGIN) != 1 or text.count(PS_MESSAGES_END) != 1:
-        raise ReleaseError("install.ps1 needs exactly one messages block")
+    begin = text.find(begin_marker)
+    end = text.find(end_marker)
+    if begin < 0 or end < begin or text.count(begin_marker) != 1 or text.count(end_marker) != 1:
+        raise ReleaseError(f"{name} needs exactly one messages block")
     head, block, tail = text[:begin], text[begin:end], text[end:]
     for label, part in (("before", head), ("after", tail)):
         if not part.isascii():
-            raise ReleaseError(f"install.ps1 has non-ASCII text {label} the messages block")
+            raise ReleaseError(f"{name} has non-ASCII text {label} the messages block")
     if "\\" in block:
         raise ReleaseError(
-            "install.ps1 messages must not contain backslashes ([regex]::Unescape would change them)"
+            f"{name} messages must not contain backslashes ([regex]::Unescape would change them)"
         )
+    for character in forbidden:
+        if character in block:
+            raise ReleaseError(f"{name} messages must not contain {character!r}")
 
     def escape(character: str) -> str:
         if character.isascii():
@@ -508,8 +490,14 @@ def escape_powershell_messages(text: str) -> str:
     return head + "".join(escape(character) for character in block) + tail
 
 
+def escape_powershell_messages(text: str) -> str:
+    """Escape the messages block of install.ps1 (see _escape_message_block)."""
+
+    return _escape_message_block(text, PS_MESSAGES_BEGIN, PS_MESSAGES_END, name="install.ps1")
+
+
 def unescape_powershell_messages(text: str) -> str:
-    """The inverse of escape_powershell_messages for \\uXXXX escapes (tests, review)."""
+    """The inverse of the message escaping for \\uXXXX escapes (tests, review)."""
 
     raw = re.sub(
         r"\\u([0-9a-fA-F]{4})",
@@ -536,6 +524,46 @@ def render_install_ps1(template: str, values: Mapping[str, str]) -> str:
     return rendered
 
 
+def render_install_cmd(template: str) -> str:
+    """install.cmd: ASCII with escaped messages and CRLF line endings.
+
+    cmd.exe reads a batch file in the console code page, and with LF-only
+    lines it can miss a `goto` label; `%` and `!` would be expanded inside
+    the `set "NAME=..."` message lines.
+    """
+
+    text = template.replace("\r\n", "\n")
+    if "@@" in text:
+        raise ReleaseError("install.cmd must not contain '@@' placeholders")
+    if not text.startswith("@echo off\n"):
+        raise ReleaseError("install.cmd must start with @echo off")
+    rendered = _escape_message_block(
+        text, CMD_MESSAGES_BEGIN, CMD_MESSAGES_END, name="install.cmd", forbidden="%!"
+    )
+    if not rendered.isascii():
+        raise ReleaseError("rendered install.cmd must be pure ASCII")
+    return rendered.replace("\n", "\r\n")
+
+
+def render_readme(template: str, *, version: str, docs_notice: str | None) -> str:
+    """README.txt for the bundle: CRLF lines, so every Windows editor shows it."""
+
+    text = template.replace("\r\n", "\n")
+    for marker in ("@@VERSION@@", "@@DOCS_NOTICE@@"):
+        if text.count(marker) != 1:
+            raise ReleaseError(f"README.txt template must contain {marker} once")
+    text = text.replace("@@VERSION@@", version)
+    if docs_notice is None:
+        # The docs section describes course-docs/, which this bundle does not have.
+        head, _, _ = text.partition("\n课程文档索引\n")
+        text = head.rstrip("\n") + "\n"
+    else:
+        text = text.replace("@@DOCS_NOTICE@@", docs_notice)
+    if "@@" in text:
+        raise ReleaseError("README.txt still contains '@@' after rendering")
+    return text.replace("\n", "\r\n")
+
+
 def check_shell_syntax(script: Path) -> list[str]:
     """Run `sh -n` (and dash/bash when present); return the shells that passed.
 
@@ -557,6 +585,70 @@ def check_shell_syntax(script: Path) -> list[str]:
             raise ReleaseError(f"{shell} -n rejects install.sh: {completed.stderr.strip()}")
         passed.append(shell)
     return passed
+
+
+# --------------------------------------------------------------------------
+# Course docs index
+
+
+@dataclass(frozen=True)
+class BundleDocs:
+    """The raw search index for course-docs/ and its source.json record."""
+
+    body: bytes
+    source: dict[str, Any]
+
+
+def _docs_module() -> Any:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # no __pycache__ inside the repository
+    try:
+        from cod_agent import docs_index
+    finally:
+        sys.dont_write_bytecode = previous
+    return docs_index
+
+
+def fetch_docs(timeout: float = 60.0) -> BundleDocs:
+    """Download the course site's search index (honours HTTPS_PROXY)."""
+
+    docs_index = _docs_module()
+    try:
+        fetched = docs_index.fetch_search_index(timeout=timeout)
+    except RuntimeError as exc:
+        raise ReleaseError(
+            f"cannot download the course docs index: {exc}; pass --docs-index FILE or --no-docs"
+        ) from exc
+    return BundleDocs(fetched.body, fetched.source_record())
+
+
+def load_docs_file(path: Path) -> BundleDocs:
+    """A saved copy of the search index; its modification time stands for the download time."""
+
+    docs_index = _docs_module()
+    try:
+        body = path.read_bytes()
+    except OSError as exc:
+        raise ReleaseError(f"cannot read --docs-index {path}: {exc}") from exc
+    if len(body) > docs_index.MAX_INDEX_BYTES:
+        raise ReleaseError(f"--docs-index {path} is larger than {docs_index.MAX_INDEX_BYTES} bytes")
+    try:
+        index = docs_index.build_index(json.loads(body.decode("utf-8-sig")))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ReleaseError(f"--docs-index {path} is not a MkDocs search index: {exc}") from exc
+    fetched_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+    fetched = docs_index.FetchedIndex(
+        body=body,
+        fetched_at=fetched_at.isoformat(timespec="seconds"),
+        source_url=docs_index.DEFAULT_URL,
+        etag=None,
+        last_modified=None,
+        pages=len(index["pages"]),
+        sections=sum(len(page["sections"]) for page in index["pages"]),
+    )
+    return BundleDocs(body, fetched.source_record())
 
 
 # --------------------------------------------------------------------------
@@ -585,25 +677,38 @@ def prepare_output_dir(path: Path) -> Path:
     return target
 
 
-def write_release(
-    out: Path,
+def bundle_name(product_version: str) -> str:
+    return f"{PRODUCT_NAME}-{product_version}"
+
+
+def _bundle_files(bundle: Path) -> list[Path]:
+    return sorted((path for path in bundle.rglob("*") if path.is_file()),
+                  key=lambda path: path.relative_to(bundle).as_posix())
+
+
+def write_bundle(
+    bundle: Path,
     *,
     wheel: Path,
     constraints: Path,
     sh_template: str,
     ps1_template: str,
+    cmd_template: str,
+    readme_template: str,
+    student_guide: str,
+    docs: BundleDocs | None,
     product_version: str,
     dist_name: str,
     dist_version: str,
-    base_url: str,
     git: GitState,
     build_info: Mapping[str, str],
     created_at: datetime,
 ) -> dict[str, Any]:
-    """Copy artifacts, render the installers and write release.json + SHA256SUMS."""
+    """Fill the bundle folder: artifacts, rendered installers, docs, release.json + SHA256SUMS."""
 
-    wheel_target = out / wheel.name
-    constraints_target = out / CONSTRAINTS_NAME
+    bundle.mkdir()
+    wheel_target = bundle / wheel.name
+    constraints_target = bundle / CONSTRAINTS_NAME
     shutil.copyfile(wheel, wheel_target)
     shutil.copyfile(constraints, constraints_target)
     wheel_sha256 = sha256_file(wheel_target)
@@ -612,29 +717,53 @@ def write_release(
         "VERSION": product_version,
         "AGENT_LIBOS_VERSION": dist_version,
         "TOOL_NAME": dist_name,
-        "BASE_URL": base_url,
         "WHEEL_NAME": wheel.name,
         "WHEEL_SHA256": wheel_sha256,
         "CONSTRAINTS_SHA256": constraints_sha256,
+        "DOCS_DIR": DOCS_DIR,
         "PYTHON": DEFAULT_PYTHON,
         "PYTHON_WINDOWS_ARM64": WINDOWS_ARM64_PYTHON,
         "DEFAULT_INDEX": DEFAULT_INDEX,
         "PYTHON_MIRROR": PYTHON_INSTALL_MIRROR,
         "UV_MIN_VERSION": UV_MIN_VERSION,
     }
-    (out / "install.sh").write_bytes(render_install_sh(sh_template, values).encode("utf-8"))
-    (out / "install.sh").chmod(0o755)
-    (out / "install.ps1").write_bytes(render_install_ps1(ps1_template, values).encode("ascii"))
+    (bundle / "install.sh").write_bytes(render_install_sh(sh_template, values).encode("utf-8"))
+    (bundle / "install.sh").chmod(0o755)
+    (bundle / "install.ps1").write_bytes(render_install_ps1(ps1_template, values).encode("ascii"))
+    (bundle / "install.cmd").write_bytes(render_install_cmd(cmd_template).encode("ascii"))
+    notice = docs.source.get("notice") if docs is not None else None
+    readme = render_readme(readme_template, version=product_version, docs_notice=notice)
+    # A byte order mark lets older Notepad versions detect UTF-8.
+    (bundle / README_NAME).write_bytes(b"\xef\xbb\xbf" + readme.encode("utf-8"))
+    (bundle / STUDENT_GUIDE_NAME).write_bytes(student_guide.replace("\r\n", "\n").encode("utf-8"))
+    docs_record: dict[str, Any] | None = None
+    if docs is not None:
+        if docs.source.get("sha256") != hashlib.sha256(docs.body).hexdigest():
+            raise ReleaseError("the docs index does not match its source record")
+        docs_dir = bundle / DOCS_DIR
+        docs_dir.mkdir()
+        (docs_dir / DOCS_INDEX_NAME).write_bytes(docs.body)
+        (docs_dir / DOCS_SOURCE_NAME).write_bytes(
+            (json.dumps(docs.source, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        )
+        docs_record = {key: docs.source.get(key) for key in
+                       ("source_url", "fetched_at", "etag", "last_modified", "bytes", "sha256", "pages", "sections")}
 
+    roles = {
+        wheel.name: "wheel",
+        CONSTRAINTS_NAME: "constraints",
+        "install.sh": "installer-posix",
+        "install.ps1": "installer-windows",
+        "install.cmd": "installer-windows-entry",
+        README_NAME: "readme",
+        STUDENT_GUIDE_NAME: "student-guide",
+        f"{DOCS_DIR}/{DOCS_INDEX_NAME}": "course-docs-index",
+        f"{DOCS_DIR}/{DOCS_SOURCE_NAME}": "course-docs-source",
+    }
     files = []
-    for name, role in (
-        (wheel.name, "wheel"),
-        (CONSTRAINTS_NAME, "constraints"),
-        ("install.sh", "installer-posix"),
-        ("install.ps1", "installer-windows"),
-    ):
-        path = out / name
-        files.append({"name": name, "role": role, "size": path.stat().st_size, "sha256": sha256_file(path)})
+    for path in _bundle_files(bundle):
+        name = path.relative_to(bundle).as_posix()
+        files.append({"name": name, "role": roles[name], "size": path.stat().st_size, "sha256": sha256_file(path)})
     manifest: dict[str, Any] = {
         "schema": MANIFEST_SCHEMA,
         "product": PRODUCT_NAME,
@@ -643,11 +772,12 @@ def write_release(
         "created_at": created_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git_commit": git.commit,
         "git_dirty": git.dirty,
-        "base_url": base_url,
+        "bundle": bundle.name,
         "wheel": wheel.name,
         "wheel_sha256": wheel_sha256,
         "constraints_sha256": constraints_sha256,
         "constraints_pins": len(constraint_pins(constraints_target.read_text(encoding="utf-8"))),
+        "course_docs": docs_record,
         "install": {
             "tool_name": dist_name,
             "console_script": CONSOLE_SCRIPT,
@@ -661,16 +791,45 @@ def write_release(
         "build": dict(build_info),
         "files": files,
     }
-    (out / MANIFEST_NAME).write_text(
+    (bundle / MANIFEST_NAME).write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     checksum_lines = [
-        f"{sha256_file(path)}  {path.name}"
-        for path in sorted(out.iterdir(), key=lambda item: item.name)
-        if path.is_file() and path.name != CHECKSUMS_NAME
+        f"{sha256_file(path)}  {path.relative_to(bundle).as_posix()}"
+        for path in _bundle_files(bundle)
+        if path.relative_to(bundle).as_posix() != CHECKSUMS_NAME
     ]
-    (out / CHECKSUMS_NAME).write_text("\n".join(checksum_lines) + "\n", encoding="ascii")
+    (bundle / CHECKSUMS_NAME).write_text("\n".join(checksum_lines) + "\n", encoding="ascii")
     return manifest
+
+
+def write_zip(bundle: Path, target: Path, *, created_at: datetime) -> Path:
+    """Zip ``bundle`` with its folder name as the only top-level entry.
+
+    Entry names are ASCII (Windows Explorer may show UTF-8 names wrongly),
+    install.sh keeps its executable bit, and timestamps are the build time.
+    """
+
+    stamp = created_at.astimezone(timezone.utc).timetuple()[:6]
+    entries: list[tuple[str, Path | None]] = [(bundle.name + "/", None)]
+    for path in sorted(bundle.rglob("*"), key=lambda item: item.relative_to(bundle).as_posix()):
+        name = f"{bundle.name}/{path.relative_to(bundle).as_posix()}"
+        entries.append((name + "/", None) if path.is_dir() else (name, path))
+    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        for name, path in entries:
+            if not name.isascii():
+                raise ReleaseError(f"bundle file names must be ASCII: {name!r}")
+            info = zipfile.ZipInfo(name, date_time=stamp)  # type: ignore[arg-type]
+            info.create_system = 3  # Unix: unzip and Archive Utility apply the mode bits
+            if path is None:
+                info.external_attr = (0o40755 << 16) | 0x10
+                archive.writestr(info, b"")
+                continue
+            mode = 0o755 if path.name == "install.sh" else 0o644
+            info.external_attr = (0o100000 | mode) << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, path.read_bytes())
+    return target
 
 
 # --------------------------------------------------------------------------
@@ -679,15 +838,22 @@ def write_release(
 
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build the COD-Agent wheel, constraints and installers for the course site.",
-    )
-    parser.add_argument(
-        "--base-url",
-        required=True,
-        help="https URL of the folder that will host the release files (no trailing slash needed)",
+        description="Build the COD-Agent installation bundle (zip) for the course files.",
     )
     parser.add_argument("--out", required=True, type=Path, help="new or empty output directory")
     parser.add_argument("--uv", help="uv executable (default: $UV or uv on PATH)")
+    docs = parser.add_mutually_exclusive_group()
+    docs.add_argument(
+        "--docs-index",
+        type=Path,
+        metavar="FILE",
+        help="use this saved search_index.json instead of downloading it from the course site",
+    )
+    docs.add_argument(
+        "--no-docs",
+        action="store_true",
+        help="leave the course docs index out (students then run `cod-agent docs update`)",
+    )
     parser.add_argument(
         "--allow-dirty",
         action="store_true",
@@ -709,14 +875,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        base_url = normalize_base_url(args.base_url)
         product_version, dist_name, dist_version = read_versions(ROOT)
-        if product_version not in base_url:
-            print(
-                f"warning: --base-url does not contain the release version {product_version}; "
-                "browsers and proxies may cache files at a fixed URL",
-                file=sys.stderr,
-            )
         git = git_state(ROOT)
         if git.dirty is not False and not args.allow_dirty:
             reason = "is not a git checkout" if git.dirty is None else "has uncommitted or untracked files"
@@ -724,10 +883,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"the source tree {reason}; commit first, or pass --allow-dirty for a test build"
             )
         uv = find_uv(args.uv)
+        try:
+            templates = {
+                "sh_template": SH_TEMPLATE.read_text(encoding="utf-8"),
+                "ps1_template": PS1_TEMPLATE.read_text(encoding="utf-8"),
+                "cmd_template": CMD_TEMPLATE.read_text(encoding="utf-8"),
+                "readme_template": README_TEMPLATE.read_text(encoding="utf-8"),
+                "student_guide": STUDENT_GUIDE.read_text(encoding="utf-8"),
+            }
+        except OSError as exc:
+            raise ReleaseError(f"cannot read a bundle template: {exc}") from exc
         out = prepare_output_dir(args.out)
-        sh_template = SH_TEMPLATE.read_text(encoding="utf-8")
-        ps1_template = PS1_TEMPLATE.read_text(encoding="utf-8")
         print(f"checking knowledge cards: {check_knowledge(ROOT)}")
+        docs: BundleDocs | None = None
+        if args.docs_index is not None:
+            docs = load_docs_file(args.docs_index)
+        elif not args.no_docs:
+            print("downloading the course docs index ...")
+            docs = fetch_docs()
+        if docs is not None:
+            print(f"  course docs: {docs.source['pages']} pages, {docs.source['sections']} sections, "
+                  f"{docs.source['bytes']} bytes ({docs.source['fetched_at']})")
         with tempfile.TemporaryDirectory(prefix="cod-agent-release-") as scratch:
             work = Path(scratch)
             print(f"building {dist_name} {dist_version} wheel with {PRODUCT_NAME} {product_version} ...")
@@ -746,34 +922,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "wheel_contract": "skipped" if args.skip_wheel_contract else "passed",
                 "platform_check": "passed" if args.check_platforms else "not run",
             }
-            manifest = write_release(
-                out,
+            created_at = datetime.now(timezone.utc)
+            bundle = out / bundle_name(product_version)
+            manifest = write_bundle(
+                bundle,
                 wheel=wheel,
                 constraints=constraints,
-                sh_template=sh_template,
-                ps1_template=ps1_template,
+                **templates,
+                docs=docs,
                 product_version=product_version,
                 dist_name=dist_name,
                 dist_version=dist_version,
-                base_url=base_url,
                 git=git,
                 build_info=build_info,
-                created_at=datetime.now(timezone.utc),
+                created_at=created_at,
             )
-        shells = check_shell_syntax(out / "install.sh")
+        shells = check_shell_syntax(bundle / "install.sh")
+        archive = write_zip(bundle, out / f"{bundle.name}.zip", created_at=created_at)
     except ReleaseError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(f"{PRODUCT_NAME} {product_version} release written to {out}")
+    print(f"{PRODUCT_NAME} {product_version} bundle written to {bundle}")
     for entry in manifest["files"]:
         print(f"  {entry['sha256']}  {entry['name']} ({entry['size']} bytes)")
     print(f"  install.sh syntax checked with: {', '.join(shells) or 'nothing (no POSIX shell, or Windows)'}")
+    if docs is None:
+        print("  no course docs index: students run `cod-agent docs update` after installing")
     if git.dirty:
         print("  warning: built from a dirty tree (git_dirty=true in release.json)")
-    print("Upload every file in that folder to", base_url + "/")
-    print("Student commands (after copying the installers to the stable URL, see the TA guide):")
-    print(f"  curl -fsSL {base_url}/install.sh | sh")
-    print(f'  powershell -ExecutionPolicy ByPass -c "irm {base_url}/install.ps1 | iex"')
+    print(f"Upload {archive} ({archive.stat().st_size} bytes) to the course files.")
+    print(f"  SHA-256: {sha256_file(archive)}")
     return 0
 
 
