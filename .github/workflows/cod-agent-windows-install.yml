@@ -236,6 +236,8 @@ jobs:
           $env:COD_AGENT_NO_PAUSE = '1'
           & cmd.exe /d /c (Join-Path $alone 'install.cmd')
           if ($LASTEXITCODE -ne 1) { throw "install.cmd without install.ps1 exited with $LASTEXITCODE, expected 1" }
+          # The runner ends a pwsh step with `exit $LASTEXITCODE`, so the expected 1 would fail it.
+          exit 0
 
       - name: Uninstall as the student guide says
         shell: pwsh
