@@ -96,7 +96,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://lab.cs.tsinghua.edu.cn/cod-ag
 - 已发布的版本目录不要覆盖或删除（可能有学生正在安装；代理和浏览器也可能缓存了旧文件）。改动一律发新版本号；
 - 回退：用旧版本目录里的两个安装脚本覆盖固定地址上的副本即可，学生重新运行安装命令就会装回旧版本；
 - 固定地址上的两个脚本建议设置 `Cache-Control: no-cache`（或很短的缓存时间），版本目录可以长期缓存；
-- `.sh`、`.ps1` 按 `text/plain` 提供即可；`install.ps1` 是纯 ASCII，不受字符集设置影响；
+- `.sh`、`.ps1` 按 `text/plain` 提供即可；`install.ps1` 是纯 ASCII，不受字符集设置影响。服务器没有为 `.ps1` 配置类型、按 `application/octet-stream` 发送也可以：Windows PowerShell 5.1 和 PowerShell 7 的 `irm` 都会返回文本（已在 Windows 上实测）；
 - 只提供 https。安装脚本也只接受 https 的发布地址（`http://` 只允许 `127.0.0.1`/`localhost`，用于本地测试）；
 - 核对线上脚本：`curl -fsSL https://lab.cs.tsinghua.edu.cn/cod-agent/install.sh | grep -E "VERSION=|WHEEL_SHA256="`，与 `release.json` 中的版本和 `wheel_sha256` 对照。
 
@@ -196,7 +196,8 @@ AI 使用记录（`.cod-agent/ai-usage.jsonl`）每行一个 JSON 对象，`v` �
 
 ## 7. 已知限制
 
-- Windows 安装脚本尚未在真实 Windows 电脑上运行过：目前只在 macOS 上用 PowerShell 7 跑通了非 Windows 分支，并用 PSScriptAnalyzer 按 Windows PowerShell 5.1 的语法、命令和类型兼容性检查过。uv 自举、Windows on ARM 检测、写入用户 PATH 等 Windows 专有分支均未实测；
+- Windows 安装脚本只在 GitHub Actions 的 Windows 虚拟机上实测过（`.github/workflows/cod-agent-windows-install.yml`）：x64 的 Windows Server 2025 和 ARM64 的 Windows 11，分别从“命令提示符”经 Windows PowerShell 5.1 运行和在 PowerShell 7 中运行，覆盖 uv 自举、ARM64 改用 Python 3.12、写入用户 PATH、含中文和空格的 `COD_AGENT_HOME`、重复安装和卸载。这些虚拟机是英文系统、管理员账户、境外网络，所以中文系统、普通用户账户、含中文的用户名、OneDrive 同步目录、杀毒软件、校园网和 TUNA/南京大学镜像都没有在 Windows 上测过；
+- 在英文系统的 Windows 上，把 `cod-agent` 的输出重定向到文件或管道时，中文会显示为 `?`（直接在终端窗口里显示正常；中文系统的代码页可以表示这些文字）；
 - 课程的 MCP 服务（云平台板卡、Vivado 等）没有接入 COD-Agent，助手不能操作板子、Vivado 或评测，这些仍由学生自己完成；
 - 安装需要访问 `astral.sh`（仅在学生没有 uv 时）、清华 TUNA PyPI 镜像和南京大学 Python 镜像；南京大学镜像同步 python-build-standalone 新版本可能滞后，此时安装脚本自动改用 uv 的官方下载源（在校外可能较慢）；
 - 构建时 `--check-platforms` 默认查询 pypi.org；若要确认 TUNA 镜像已同步全部依赖版本，构建时设置 `UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`；

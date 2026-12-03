@@ -3,10 +3,42 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import sys
 from pathlib import Path
 
 from cod_agent import PRODUCT_NAME, __version__
+
+OUTPUT_ERRORS = "cod_agent_fallback"
+# Redirected output uses the ANSI code page.  The Chinese one (GBK) has no
+# check marks, so a saved `cod-agent doctor` report would show "?" for both
+# results; a terminal window shows the originals.
+_FALLBACKS = {"✓": ("√", "v"), "✗": ("×", "x"), "⚠": ("!",)}
+
+
+def _output_fallback(exc: UnicodeError) -> tuple[str, int]:
+    if not isinstance(exc, UnicodeEncodeError):
+        raise exc
+    out = []
+    for char in exc.object[exc.start:exc.end]:
+        for candidate in (*_FALLBACKS.get(char, ()), "?"):
+            try:
+                candidate.encode(exc.encoding)
+            except (UnicodeError, LookupError):
+                continue
+            out.append(candidate)
+            break
+    return "".join(out), exc.end
+
+
+def configure_output(streams: tuple[object, ...] | None = None) -> None:
+    """Never fail on characters the output encoding lacks; show close substitutes."""
+    codecs.register_error(OUTPUT_ERRORS, _output_fallback)
+    for stream in streams if streams is not None else (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors=OUTPUT_ERRORS)  # type: ignore[attr-defined]
+        except (AttributeError, ValueError):
+            pass
 
 
 def _libos_version() -> str:
@@ -101,11 +133,7 @@ def _report(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(errors="replace")
-        except (AttributeError, ValueError):
-            pass
+    configure_output()
     args = _parser().parse_args(argv)
     from cod_agent.launcher import drop_unusable_proxies
 

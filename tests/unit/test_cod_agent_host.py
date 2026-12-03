@@ -331,3 +331,19 @@ def test_environment_key_is_kept_when_no_key_is_stored(monkeypatch: pytest.Monke
     monkeypatch.setattr(launcher, "_KEY_AT_START", None)
     launcher.prepare_environment(settings)
     assert os.environ.get(KEY_ENV) is None
+
+
+@pytest.mark.parametrize(("encoding", "expected"), (("cp936", "√ 已找到 · × 未找到 · ! 注意"),
+                                                    ("cp1252", "v ??? · × ??? · ! ??"),
+                                                    ("utf-8", "✓ 已找到 · ✗ 未找到 · ⚠ 注意")))
+def test_redirected_output_keeps_check_marks_readable(encoding: str, expected: str) -> None:
+    import io
+
+    from cod_agent.cli import configure_output
+
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+    configure_output((stream,))
+    stream.write("✓ 已找到 · ✗ 未找到 · ⚠ 注意")
+    stream.flush()
+    assert raw.getvalue().decode(encoding) == expected

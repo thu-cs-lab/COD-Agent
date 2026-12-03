@@ -87,4 +87,3 @@ class ProjectState:
         else:
             data["lab"] = lab_id
         self.save(data)
-
