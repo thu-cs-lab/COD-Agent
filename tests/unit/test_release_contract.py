@@ -1278,6 +1278,7 @@ def test_python_wheel_scope_is_the_core_package_plus_the_course_product() -> Non
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     packages = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"]
     assert packages == ["agent_libos", "cod_agent"]
+    assert pyproject["tool"]["check-wheel-contents"]["toplevel"] == packages
     assert tuple(packages) == WHEEL_TOP_LEVEL_PACKAGES
     assert {"cod_agent/__init__.py", "cod_agent/cli.py"} <= WHEEL_REQUIRED_FILES
     readme = (ROOT / "README.md").read_text(encoding="utf-8")

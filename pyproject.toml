@@ -78,6 +78,9 @@ cod-agent = "cod_agent.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["agent_libos", "cod_agent"]
 
+[tool.check-wheel-contents]
+toplevel = ["agent_libos", "cod_agent"]
+
 [tool.hatch.build.targets.sdist]
 include = [
     "/CHANGELOG.md",
