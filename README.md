@@ -343,8 +343,9 @@ The Quick Start above is the supported checkout onboarding path. The core source
 environment is installed with `uv sync --frozen`; add only the integration extra
 you need, such as `mcp`, `postgres`, or `pty`.
 
-The Python wheel contains `agent_libos` with its immutable built-in Tool Skills
-and `cod_agent` with its troubleshooting cards. It installs four commands.
+The Python wheel contains the core `agent_libos` package with its immutable
+built-in Tool Skills and the `cod_agent` package with its troubleshooting
+cards. It installs four commands.
 `agent-libos` runs the general workbench and CLI, `agent-libos-gui-server`
 serves the desktop app, `agent-libos-migrate-tool-groups` handles offline
 migration, and `cod-agent` runs the course tutor. The [course bundle](docs/cod-agent/student-guide.md)
