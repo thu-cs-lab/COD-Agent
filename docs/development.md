@@ -83,6 +83,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 python = str(Path(sys.executable).absolute())
 bin_dir = Path(python).parent
@@ -95,7 +96,7 @@ with tempfile.TemporaryDirectory(prefix="agent-libos-sdist-smoke-") as work:
          "assert agent_libos.__version__ == importlib.metadata.version('agent-libos')"],
         cwd=work, env=env, check=True,
     )
-    for name in ("agent-libos", "agent-libos-gui-server", "agent-libos-migrate-tool-groups"):
+    for name in tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["scripts"]:
         subprocess.run([str(bin_dir / (name + suffix)), "--help"],
                        cwd=work, env=env, check=True, capture_output=True, text=True)
     result = subprocess.run(
@@ -392,9 +393,9 @@ safety oracles passing.
 
 ## Release Artifacts
 
-The core Python wheel contains only the `agent_libos` package and its three
-console entrypoints: `agent-libos`, `agent-libos-gui-server`, and the explicit
-offline `agent-libos-migrate-tool-groups` migration command. The source
+The Python wheel includes `agent_libos` and `cod_agent`. It installs the
+`agent-libos` CLI, `agent-libos-gui-server`, the offline migration command
+`agent-libos-migrate-tool-groups` and the `cod-agent` course tutor. The source
 distribution additionally contains the
 repository-level PTY module, example Skill and Image packages, benchmarks,
 tests, and documentation. Electron sources are not part of either Python
@@ -430,8 +431,8 @@ reviewed core requirements and `postgres`, `pty`, and `mcp` optional metadata.
 CI builds the pair once, records `SHA256SUMS`, and makes all four Python-version
 jobs download and verify that same pair before installing hash-checked locked
 dependencies and the artifact itself into fresh
-environments, checking dependency consistency, running all three entrypoint
-help commands from outside the source tree, and executing the deterministic
+environments, checking dependency consistency, running the three core
+commands with `--help` from outside the source tree, and executing the deterministic
 demo against an in-memory store. The build job waits for its declared pre-build
 gates; the clean-install matrix is downstream of that build, so the candidate
 is not release-validated until every smoke job also succeeds.

@@ -46,7 +46,7 @@ COD-Agent 的代码在仓库的 `cod_agent/` 包中，和 Agent libOS 核心 `ag
 3. 构建：
 
    ```sh
-   uv run python scripts/build_cod_agent_release.py --out /tmp/cod-agent-2026.12.0 --check-platforms
+   uv run python scripts/build_cod_agent_release.py --out /tmp/cod-agent-2026.12.1 --check-platforms
    ```
 
    构建脚本不会修改仓库：wheel 在临时目录中构建，输出只写到 `--out`（必须是仓库外的新目录或空目录），包括 `COD-Agent-<版本>/` 文件夹和同名的 `.zip`。它会依次检查：
@@ -75,12 +75,12 @@ COD-Agent 的代码在仓库的 `cod_agent/` 包中，和 Agent libOS 核心 `ag
 
 COD-Agent 不预设服务商，也没有课程模型网关：学生在 `cod-agent setup` 中自己填写任何兼容 OpenAI Chat Completions 接口的服务地址（`https://`）、模型名称、上下文窗口和 API Key。
 
-- 上下文窗口默认 262144（256k），最小 32768（助手的说明和工具描述就占约 2 万 token）。设置得比模型实际支持的长度大时，对话变长后服务商会报“超过上下文长度”，学生按提示重新运行 `cod-agent setup` 改小即可；
+- 上下文窗口默认 `262144`，允许 `32768` 至 `2000000` 个 token。说明和工具描述约占 2 万 token。`k`、`M` 分别乘以 1000、1000000，例如 `256k` 表示 `256000`。请用整数填写模型的精确上限，避免因设得过大而超出服务商允许的上下文长度。学生可重新运行 `cod-agent setup` 调整。
 - 密钥按服务地址的主机名（含端口）分别保存在学生的配置目录里，换服务时不会把已保存的密钥发给另一个服务；
 - 每轮对话的调用上限在 `cod_agent/config.py` 中：模型调用 360 次、工具调用 720 次（软上限，超出后助手会被要求收尾，再超出约四分之一时停止），每个助手进程累计 12000 次模型调用、30000 次工具调用。改动后要升级版本号；
 - 验证一个服务：`cod-agent setup --base-url <服务地址> --model <模型名称> --key-env <存放测试密钥的环境变量>`，再运行 `cod-agent doctor`。
 
-## 5. 维护排障知识卡片（`cod_agent/knowledge/`）
+## 5. 维护排障知识卡片
 
 助手在回答时会检索两类资料：课程文档的搜索索引（随课程文件里的安装包分发，安装时导入；学生也可以运行 `cod-agent docs update` 或 `/docs` 从课程网站更新；不随 wheel 分发，也不在代码仓库里），以及随 wheel 分发的知识卡片：
 

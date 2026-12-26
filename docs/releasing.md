@@ -366,9 +366,10 @@ production upload, set the JSON base exactly as below. For a TestPyPI smoke,
 run the same block immediately after that upload with the TestPyPI JSON base
 shown above. The block requires exactly the canonical wheel and sdist, compares
 the index-declared and downloaded SHA-256 values and sizes with the canonical
-files, installs the downloaded wheel into a fresh environment, and exercises
-metadata, import, all three console entrypoints, and the deterministic
-in-memory demo:
+files and installs the downloaded wheel into a fresh environment. Run it from
+the reviewed checkout root. The isolated interpreter checks the installed
+version and every console script name and target against `[project.scripts]`
+in that checkout. Each command must also pass `--help` before the in-memory demo.
 
 ```bash
 set -Eeuo pipefail
@@ -469,37 +470,35 @@ uv pip install \
   --index-url https://pypi.org/simple \
   "$RELEASE_READBACK_WHEEL"
 
-"$RELEASE_READBACK_PYTHON" - "$RELEASE_VERSION" <<'PY'
+"$RELEASE_READBACK_PYTHON" -I - "$RELEASE_VERSION" "$PWD/pyproject.toml" <<'PY'
 from importlib import metadata
+from pathlib import Path
 import sys
+import tomllib
 
 import agent_libos
+import cod_agent
 
-expected_version = sys.argv[1]
+expected_version, project_file = sys.argv[1:]
 distribution = metadata.distribution("agent-libos")
 if distribution.version != expected_version or agent_libos.__version__ != expected_version:
     raise SystemExit("installed metadata/import version mismatch")
-expected_scripts = {
-    "agent-libos",
-    "agent-libos-gui-server",
-    "agent-libos-migrate-tool-groups",
-}
-actual_scripts = {
-    entry.name
+with Path(project_file).open("rb") as stream:
+    expected_scripts = sorted(tomllib.load(stream)["project"]["scripts"].items())
+actual_scripts = sorted(
+    (entry.name, entry.value)
     for entry in distribution.entry_points
     if entry.group == "console_scripts"
-}
+)
 if actual_scripts != expected_scripts:
-    raise SystemExit(
-        f"console entrypoint set differs: expected={sorted(expected_scripts)!r} "
-        f"actual={sorted(actual_scripts)!r}"
-    )
+    raise SystemExit(f"console entrypoint set differs: expected={expected_scripts!r} actual={actual_scripts!r}")
 print(f"metadata-and-entrypoints-ok {expected_version}")
 PY
 
 "$RELEASE_READBACK_BIN/agent-libos" --help >/dev/null
 "$RELEASE_READBACK_BIN/agent-libos-gui-server" --help >/dev/null
 "$RELEASE_READBACK_BIN/agent-libos-migrate-tool-groups" --help >/dev/null
+"$RELEASE_READBACK_BIN/cod-agent" --help >/dev/null
 (
   cd "$RELEASE_READBACK_DIR"
   "$RELEASE_READBACK_BIN/agent-libos" --db local demo > demo.json

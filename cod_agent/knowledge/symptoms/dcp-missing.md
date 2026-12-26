@@ -25,7 +25,7 @@ ERROR: [Runs 36-527] DCP does not exist: .../pll_example.dcp
 ## 如何确认
 1. 在 Vivado 的 Sources/Hierarchy 窗口看当前顶层是谁（加粗显示），是否是本实验要求的顶层模块。
 2. 在 IP Sources 中列出工程里的 IP，逐个确认它在当前顶层下是否被例化。
-3. 下载 CI 的 artifacts，在 `runs/*/runme.log` 中定位报错的 IP 名，用 explain_log 解释。
+3. 先看 CI 控制台。若归档含 `runs/*/runme.log`，从中定位报错的 IP 名。若无归档，按 ci-vs-local 卡在本地复现，再用 explain_log 解释首错。
 
 ## 怎么改的方向（不给代码）
 - 把正确的模块设为顶层（右键 Set as Top），提交更新后的 xpr。

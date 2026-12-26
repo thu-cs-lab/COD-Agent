@@ -423,7 +423,7 @@ checkout or release artifact.
   hash-checked dependencies exported from the root lock, and then install the
   artifact without dependency re-resolution. The source build uses the frozen
   release backend without build isolation. Each job checks dependency
-  consistency, exercises all three installed console entrypoints plus the
+  consistency, exercises the three core Runtime commands plus the
   deterministic demo, and starts self-contained exact-v3 stdio and loopback
   Streamable HTTP SDK servers through the clean-installed Runtime Resource,
   Resource Template, Prompt, Completion, bounded resource-subscription, and Tool
@@ -486,9 +486,12 @@ its reproducible report outside this status summary.
   mutation and may be viewed or archived only with Agent libOS 1.0.1; still
   older stores require their matching archived release. Checkpoint and Image
   artifact versions remain independent of the store schema.
-- The Python wheel contains the core `agent_libos` package and its three console
-  entrypoints: `agent-libos`, `agent-libos-gui-server`, and the explicit offline
-  `agent-libos-migrate-tool-groups` migration command. Repository-level PTY
+- The Python wheel contains `agent_libos` and `cod_agent`. It installs
+  `agent-libos`, `agent-libos-gui-server`, the offline migration command
+  `agent-libos-migrate-tool-groups` and the course tutor `cod-agent`.
+  The [release readback](releasing.md#5-tag-and-publish-outside-ci) covers all
+  four commands. Course bundle distribution and Windows installer validation
+  are described in the [TA guide](cod-agent/ta-guide.md). Repository-level PTY
   module, example Skill and Image assets, benchmarks, tests, and documentation
   are source-distribution or checkout assets, as documented in the README.
 - Git is a Python Runtime/model-tool surface only. It requires an existing

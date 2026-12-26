@@ -11,6 +11,18 @@ receipt.
 
 ## Start here
 
+### COD-Agent 计组实验排障助手
+
+学生从网络学堂的课程文件安装 `cod-agent`。它读取项目文件，在
+`.cod-agent/work/` 下生成诊断文件，并记录 AI 使用情况。下方的
+`agent-libos` 是可编辑项目的通用工作台，使用独立的配置和命令。
+
+- **学生**　按[学生手册](cod-agent/student-guide.md)安装、检查工具链、配置模型并导出实验报告所需的记录。
+- **助教**　按[助教手册](cod-agent/ta-guide.md)构建、试装、分发或回退课程安装包。
+- **知识卡维护者**　按[知识卡维护说明](cod-agent/ta-guide.md#5-维护排障知识卡片)核对课程要求、更新索引和版本号。
+
+### Agent libOS
+
 | Goal | Read first | Then use |
 | --- | --- | --- |
 | Run the token-free local demo | [README quick start](../README.md#3-to-5-minute-quick-start) | [Troubleshooting](troubleshooting.md) |
@@ -146,6 +158,7 @@ between visibility, authority, effect, operation, and evidence are unclear.
 
 ### Interfaces and operations
 
+- [COD-Agent student guide](cod-agent/student-guide.md) and [TA guide](cod-agent/ta-guide.md)
 - [CLI guide](cli.md)
 - [Machine-generated exhaustive CLI reference](cli_reference.md)
 - [Python API](python_api.md)

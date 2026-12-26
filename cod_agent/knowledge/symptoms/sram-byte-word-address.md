@@ -8,7 +8,7 @@ verified: false
 
 ## 症状
 - 写入的数据出现在错误的位置，读回时与预期错位；相邻几次写入互相覆盖。
-- lab3 的 `test_error_addr` 指向的地址与实际写入位置对不上。
+- lab3 读请求的地址与实际写入位置对不上。
 - lab4 评测中 SRAM 里的数据与收发的数据不一致。
 
 ## 原因
@@ -18,7 +18,7 @@ verified: false
 
 ## 如何确认
 1. 在每个请求中同时记录 Wishbone 地址 `adr` 与 SRAM 端的 `*_ram_addr`、`*_ram_be_n`，手算对应关系是否为“去掉最低 2 位”。
-2. lab3：比较 `test_error_addr` 与出错时刻 SRAM 端的地址。
+2. lab3 在失败读的 ACK 采样沿查看 `wbm_adr_o`，换算后与该请求的 SRAM 字地址对照。旧版 `817ccb0`、`a6fe4ac` 在 `ST_ERROR` 才采样，`test_error_addr` 可能显示为零。确认 `sram_tester` 已改为读 ACK 时锁存后，才可使用该寄存器。
 3. 平台“内存总线分析”只记录 BaseRAM，显示的是抹去最低两位的 Wishbone 字节地址，可用来对照。
 
 ## 怎么改的方向（不给代码）

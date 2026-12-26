@@ -69,7 +69,7 @@ def _parser() -> argparse.ArgumentParser:
     setup.add_argument("--base-url", metavar="URL", help="服务地址（Base URL，通常以 /v1 结尾）")
     setup.add_argument("--model", help="模型名称")
     setup.add_argument("--context-window", type=_token_count, metavar="N",
-                       help=f"上下文窗口 token 数，例如 131072 或 128k（默认 {DEFAULT_CONTEXT_WINDOW}）")
+                       help=f"上下文窗口 token 数，例如 131072（128k 表示 128000，默认 {DEFAULT_CONTEXT_WINDOW}）")
     setup.add_argument("--key-env", metavar="VAR", help="从该环境变量读取 API Key")
     setup.add_argument("--key-stdin", action="store_true", help="从标准输入读取 API Key")
     setup.add_argument("--no-test", action="store_true", help="保存前不测试连接")
@@ -92,15 +92,15 @@ def _token_count(text: str) -> int:
 
     value = parse_token_count(text)
     if value is None:
-        raise argparse.ArgumentTypeError("应为整数，例如 131072 或 128k")
+        raise argparse.ArgumentTypeError("请输入 token 数，例如 131072（128k 表示 128000）")
     return value
 
 
 def _setup(args: argparse.Namespace) -> int:
     from cod_agent.wizard import interactive_setup, read_key_from, scripted_setup
 
-    scripted = (args.base_url, args.model, args.context_window, args.key_env, args.key_stdin)
-    if any(value not in (None, False) for value in scripted):
+    options = (args.base_url, args.model, args.context_window, args.key_env)
+    if args.key_stdin or args.no_test or any(value is not None for value in options):
         key = read_key_from(args.key_env, args.key_stdin)
         if args.key_env and not key:
             print(f"环境变量 {args.key_env} 没有设置或为空。", file=sys.stderr)

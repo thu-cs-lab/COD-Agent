@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+from importlib import metadata
 import json
 from pathlib import Path
 import re
+import sys
 import tomllib
+from types import SimpleNamespace
+
+import pytest
 
 from agent_libos.config.defaults import SkillDefaults
 from scripts import test_matrix
@@ -69,8 +74,6 @@ def test_release_runbook_matches_security_and_uses_bound_readback() -> None:
         '"/blob/main/" in long_description',
         "metadata-and-entrypoints-ok",
         "entrypoint-help-and-demo-ok",
-        '"agent-libos-gui-server"',
-        '"agent-libos-migrate-tool-groups"',
     ):
         assert required in releasing
 
@@ -78,6 +81,39 @@ def test_release_runbook_matches_security_and_uses_bound_readback() -> None:
     assert len(python_heredocs) >= 4
     for index, source in enumerate(python_heredocs):
         compile(source, f"docs/releasing.md heredoc {index}", "exec")
+
+
+def test_release_readback_checks_all_installed_console_scripts(monkeypatch: pytest.MonkeyPatch) -> None:
+    releasing = _read("docs/releasing.md")
+    project = tomllib.loads(_read("pyproject.toml"))["project"]
+    scripts = project["scripts"]
+    help_commands = re.findall(r'^"\$RELEASE_READBACK_BIN/([^"]+)" --help >/dev/null$', releasing, re.M)
+    assert sorted(help_commands) == sorted(scripts)
+
+    # Exercise the actual post-install check without contacting either package index.
+    marker = '''"$RELEASE_READBACK_PYTHON" -I - "$RELEASE_VERSION" "$PWD/pyproject.toml" <<'PY'\n'''
+    source = releasing.split(marker, 1)[1].split("\nPY\n", 1)[0]
+    check = compile(source, "docs/releasing.md installed metadata", "exec")
+    monkeypatch.setattr(sys, "argv", ["-", project["version"], str(ROOT / "pyproject.toml")])
+    entries = [
+        metadata.EntryPoint(name=name, value=value, group="console_scripts")
+        for name, value in scripts.items()
+    ]
+    dist = SimpleNamespace(version=project["version"], entry_points=entries)
+    monkeypatch.setattr(metadata, "distribution", lambda name: dist)
+    exec(check, {})
+    for entry in entries:
+        dist.entry_points = [other for other in entries if other != entry]
+        with pytest.raises(SystemExit, match="console entrypoint set differs"):
+            exec(check, {})
+    wrong = metadata.EntryPoint(name="cod-agent", value="wrong:main", group="console_scripts")
+    for invalid in (
+        [wrong if entry.name == wrong.name else entry for entry in entries],
+        [*entries, entries[0]],
+    ):
+        dist.entry_points = invalid
+        with pytest.raises(SystemExit, match="console entrypoint set differs"):
+            exec(check, {})
 
 
 def test_standard_checks_distinguish_focused_and_complete_evidence() -> None:

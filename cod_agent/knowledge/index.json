@@ -297,6 +297,9 @@
       "mcause",
       "mstatus",
       "MPP",
+      "MIE",
+      "MPIE",
+      "mtval",
       "mtime",
       "mtimecmp",
       "CLINT",
@@ -306,7 +309,8 @@
       "EN_INT",
       "EN_PAGING",
       "uCore",
-      "NPU"
+      "NPU",
+      "rdcycle"
     ],
     "verified": false,
     "path": "labs/ex2.md",
@@ -563,7 +567,7 @@
   },
   {
     "id": "lab3-tb-false-pass",
-    "title": "lab3 模板 tb 结束得太早又不检查结果，看起来“没有报错”",
+    "title": "lab3 旧模板提前结束，仿真“没有报错”却未完成测试",
     "kind": "symptom",
     "labs": [
       "lab3"
@@ -1010,7 +1014,7 @@
   },
   {
     "id": "tb-uart-baud-mismatch",
-    "title": "处理器 testbench 的串口模型波特率与设计不一致，且没有 $finish",
+    "title": "处理器 testbench 的串口波特率与设计不一致或结束条件不合适",
     "kind": "symptom",
     "labs": [
       "lab5",

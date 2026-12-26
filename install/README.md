@@ -16,7 +16,7 @@ first check because the SHA-256 placeholders are not filled in. The bundle is
 rendered by `scripts/build_cod_agent_release.py`:
 
 ```sh
-uv run python scripts/build_cod_agent_release.py --out /tmp/cod-agent-2026.12.0
+uv run python scripts/build_cod_agent_release.py --out /tmp/cod-agent-2026.12.1
 ```
 
 It writes `COD-Agent-<version>/` and `COD-Agent-<version>.zip` into `--out`:

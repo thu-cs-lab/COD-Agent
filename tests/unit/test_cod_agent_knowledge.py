@@ -114,6 +114,48 @@ def test_lab_ids_mirror_the_product_lab_list() -> None:
     assert LAB_IDS == labs.LAB_IDS == docs_index.LAB_IDS
 
 
+def test_lab3_diagnostics_distinguish_legacy_sampling_and_four_state_checks() -> None:
+    cards = {card.id: card.body for card in load_cards()[0]}
+    for name in ("lab3", "lab3-tb-false-pass", "sram-byte-word-address"):
+        for term in ("817ccb0", "a6fe4ac", "ST_ERROR", "读 ACK", "test_error_addr"):
+            assert term in cards[name], (name, term)
+    for name in ("lab3", "lab3-tb-false-pass", "sram-tristate-xz"):
+        for term in ("四态", "X/Z", "失配", "未选中字节"):
+            assert term in cards[name], (name, term)
+
+
+def test_2026_lab_guides_cover_interrupt_requirements_and_board_image_options() -> None:
+    cards, _ = load_cards()
+    guides = {card.id: card.body for card in cards if card.kind == "lab"}
+    for name in ("CSRRW", "CSRRS", "CSRRC", "CSRRWI", "CSRRSI", "CSRRCI", "MIE", "MPIE", "MPP", "mtval"):
+        assert re.search(rf"\b{name}\b", guides["ex2"]), name
+    assert "mstatus.MIE=1" in guides["ex2"]
+    assert "make EN_UART16550=n" in guides["lab6"] and "EN_FENCEI=y" in guides["lab6"]
+    for flag in ("EN_UART16550=n", "EN_INT=y", "EN_PAGING=y", "EN_MTEST=y"):
+        assert flag in guides["ex2"]
+
+
+def test_lab_guides_distinguish_instruction_requirements_by_milestone() -> None:
+    cards, _ = load_cards()
+    goals = {card.id: _section(card.body, "目标与交付物") for card in cards if card.kind == "lab"}
+    for lab_id in ("lab1", "lab5", "lab6"):
+        for term in ("8 条指令", "实验 1", "实验 6", "额外", "验收"):
+            assert term in goals[lab_id], (lab_id, term)
+    for term in ("19 条", "3 条 RISC-V B", "0.92"):
+        assert term in goals["lab6"], term
+
+
+def test_npu_guide_distinguishes_report_scope_and_timer_frequencies() -> None:
+    cards, _ = load_cards()
+    goals = _section(next(card.body for card in cards if card.id == "ex2"), "目标与交付物")
+    for term in (
+        "选一个方向", "5 组不同规模", "图表可选", "汇总后最佳的一组",
+        "连续运行 5 次", "前 2 次预热", "后 3 次总运算量除以总耗时",
+        "`mtime` 用 10 MHz", "`rdcycle` 用 CPU 时钟频率",
+    ):
+        assert term in goals, term
+
+
 def test_explain_log_patterns_link_to_existing_cards() -> None:
     from cod_agent.analysis import logpatterns
 

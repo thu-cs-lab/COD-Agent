@@ -11,7 +11,7 @@ verified: true
 - CPU 从 `0x80000000` 取指得到 X，或程序跑到某处后读出 X。
 
 ## 原因
-- `tb.sv:49-51` 的 `BASE_RAM_INIT_FILE`、`EXT_RAM_INIT_FILE`、`FLASH_INIT_FILE` 默认是 `/tmp/main.bin` 等占位路径，需要改成你本机文件的绝对路径；Windows 路径中的反斜杠要转义（模板注释：`D:\\foo\\bar.bin`）。文件打不开时，tb 只打印上面的提示，SRAM 模型保持未初始化（全为 X）。
+- `tb.sv` 的 `BASE_RAM_INIT_FILE`、`EXT_RAM_INIT_FILE`、`FLASH_INIT_FILE` 默认是 `/tmp/main.bin` 等占位路径，需要改成你本机文件的绝对路径；Windows 路径中的反斜杠要转义（模板注释：`D:\\foo\\bar.bin`）。文件打不开时，tb 只打印上面的提示，SRAM 模型保持未初始化（全为 X）。
 - 文件格式不对：tb 按纯二进制读取，应是 `objcopy -O binary` 得到的 `.bin`，而不是 ELF 或文本格式。
 - 文件只覆盖开头一段：超出文件长度的内存仍是 X。课程问答记录过实验 6 仿真 kernel.bin 时 `lb` 读出 X，原因是 kernel.bin 不够长；可以把它补齐到 4 MB 再仿真（上板时内存里是随机值而不是 X）。
 - lab3/lab4 的 tb 也有同样的参数，但那两个实验不需要预装数据，看到这条提示可以忽略。

@@ -43,6 +43,10 @@ The wheel also installs `agent-libos-migrate-tool-groups`, an explicit offline,
 one-time migration command for legacy stores. It defaults to a rolled-back dry
 run and is not a normal Runtime control surface; see [Tool Skills](tools_and_jit.md).
 
+The fourth command, `cod-agent`, opens the Computer Organization lab tutor.
+It has its own [setup, diagnostics, and report commands](cod-agent/student-guide.md).
+The CLI options and project editing workflow below apply to `agent-libos`.
+
 Use `--db` to select a runtime store. The reserved `user` target resolves to
 the persistent `~/.agent-libos/runtime/agent-libos.sqlite`. The standard CLI
 commands use this target by default. The terminal workbench chooses a dedicated

@@ -20,7 +20,7 @@ Ask = Callable[[str], str]
 Test = Callable[[ModelSettings, str | None], ModelCheck]
 
 URL_RULE = "服务地址需要以 https:// 开头（本机调试可用 http://127.0.0.1），不能包含用户名、密码或查询参数。"
-WINDOW_RULE = f"上下文窗口应是 {MIN_CONTEXT_WINDOW} 到 {MAX_CONTEXT_WINDOW} 之间的整数，例如 131072 或 128k。"
+WINDOW_RULE = f"上下文窗口应为 {MIN_CONTEXT_WINDOW} 到 {MAX_CONTEXT_WINDOW} 个 token，例如 131072（128k 表示 128000）。"
 
 
 def _ask(prompt: str) -> str:
@@ -69,7 +69,7 @@ def interactive_setup(ask: Ask = _ask, ask_secret: Ask = _ask_secret, test: Test
     print(f"上下文窗口是模型一次能处理的 token 数，见服务商的模型说明。不确定时直接回车使用 {default_window}；")
     print("如果对话时提示超过上下文长度，再运行 cod-agent setup 改成服务商文档里的数值。")
     while True:
-        raw = ask(f"上下文窗口（token 数，可写 131072 或 128k）[{default_window}]：").strip()
+        raw = ask(f"上下文窗口（建议填精确 token 数，128k 表示 128000）[{default_window}]：").strip()
         window = parse_token_count(raw) if raw else default_window
         if window is not None and MIN_CONTEXT_WINDOW <= window <= MAX_CONTEXT_WINDOW:
             break
@@ -118,7 +118,8 @@ def scripted_setup(*, base_url: str | None, model: str | None, context_window: i
     if not model_name:
         print("缺少 --model（模型名称）。", file=sys.stderr)
         return 2
-    window = context_window or (now.context_window if same and now else DEFAULT_CONTEXT_WINDOW)
+    default_window = now.context_window if same and now else DEFAULT_CONTEXT_WINDOW
+    window = default_window if context_window is None else context_window
     settings_model = ModelSettings(provider=service_id(base_url), base_url=base_url, model=model_name,
                                    context_window=window)
     try:

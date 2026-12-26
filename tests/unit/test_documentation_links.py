@@ -290,6 +290,8 @@ def test_readme_and_docs_home_link_narrative_and_generated_entrypoints() -> None
         "glossary.md",
         "troubleshooting.md",
         "agent_images.md",
+        "cod-agent/student-guide.md",
+        "cod-agent/ta-guide.md",
     ):
         assert f"]({target})" in docs_home
 

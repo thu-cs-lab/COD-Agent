@@ -778,7 +778,7 @@ PATTERNS: tuple[LogPattern, ...] = (
         "在 CI 或脚本中通过 launch_runs 运行时，详细的错误写在该运行目录的 runme.log 中，主日志里不一定能看到。",
         (
             "打开 <工程名>.runs/synth_1/runme.log（或 impl_1/runme.log），找到第一条 ERROR；"
-            "CI 中可以下载作业的 artifacts 查看。",
+            "CI 中先查控制台，若 artifacts 中有 runs 日志再下载查看，缺失时在本地用同一提交复现。",
         ),
         ("ci-vs-local",),
         subject=r"'?((?:synth|impl)_\d+)'?",
@@ -1090,7 +1090,7 @@ PATTERNS: tuple[LogPattern, ...] = (
         ("exiting due to",),
         "Verilator 因为警告而退出",
         "Verilator 默认在出现 lint 警告时以失败状态退出（可以用 -Wno-fatal 改变这一行为）。"
-        "课程 CI 中的 linter 检查（linter.log）不会让任务失败，但这些警告往往指出了真实的问题。",
+        "旧模板只打印退出码，修订版会将 lint 失败传给 CI。请核对本次提交的 run-linter.py 和 linter.log。",
         ("从日志开头逐条查看 %Warning-XXX 消息，判断是否需要修改。",),
         ("ci-vs-local",),
     ),
@@ -1419,12 +1419,12 @@ PATTERNS: tuple[LogPattern, ...] = (
         r"\.bit:? no matching files|No files to upload|(?:bitstream|\.bit)\b.{0,40}\b(?:not found|not generated|missing|"
         r"does not exist)",
         ("no matching files", "no files to upload", "bitstream", ".bit"),
-        "CI 没有产出比特流",
-        "CI 作业结束时没有找到要上传的 .bit 文件，说明综合或实现在 CI 上失败了。本地能生成而 CI 不能时，"
+        "CI 未找到比特流或待上传的产物",
+        "产物缺失可能由更早的步骤失败或路径不匹配引起。本地能生成而 CI 不能时，"
         "常见原因是有文件没有提交、工程中有同名模块或本机绝对路径，或者顶层设置与 IP 不匹配。",
         (
-            "下载这个作业的 artifacts（失败时也会保留），查看 runs 目录下 synth_1、impl_1 的 runme.log 中的第一条 ERROR，"
-            "再交给 explain_log 分析。",
+            "先查作业控制台的失败步骤和首条 ERROR。若归档中有 runs 日志，查看对应的 runme.log。"
+            "在检查 .bit 或更早步骤失败时可能没有 runs 目录，可在本地复现同一提交并查看 thinpad_top.runs 下的日志。",
             "用 git status 检查新加的源文件、约束文件和 IP 的 .xci 是否都已提交并推送。",
         ),
         ("ci-vs-local",),
@@ -1446,10 +1446,9 @@ PATTERNS: tuple[LogPattern, ...] = (
         "ci-linter-log", "gitlab-ci", "info",
         r"\blinter\.log\b",
         ("linter.log",),
-        "linter.log 中有代码检查的详细结果",
-        "linter.log 是 CI 中 Verilator 代码检查的输出。它本身不会让任务失败，但其中的警告常常能提示语法、位宽和锁存器等问题；"
-        "需要下载作业的 artifacts 才能看到。",
-        ("在作业页面下载 artifacts，打开 linter.log，把其中的内容交给 explain_log 逐条分析。",),
+        "核对 CI 的 linter.log",
+        "linter.log 记录 Verilator 的检查输出。旧模板只打印退出码，修订版会把 lint 失败传给 CI。",
+        ("先看控制台确认是否运行了 lint。若归档中有 linter.log，可将其中的内容交给 explain_log 分析。",),
         ("ci-vs-local",),
     ),
     # ------------------------------------------------------------ orthogonal hint (checked on every non-ASCII line)

@@ -409,6 +409,14 @@ GITLAB_CI = (
 )
 
 
+def test_ci_guidance_handles_missing_artifacts_and_version_specific_lint_failures() -> None:
+    steps = " ".join(get_pattern("ci-no-bitstream").next_steps_zh)
+    assert "控制台" in steps and "可能没有 runs" in steps and "本地复现" in steps
+    for name in ("verilator-warnings-as-errors", "ci-linter-log"):
+        text = get_pattern(name).explain_zh
+        assert "旧模板" in text and "修订版" in text and "不会让任务失败" not in text
+
+
 def test_gitlab_ci_log_with_ansi_sections_and_timestamps() -> None:
     report = explain(GITLAB_CI)
     assert report["detected"] == {"gitlab-runner": "17.5.2"}

@@ -1439,7 +1439,7 @@ def test_canonical_release_docs_cover_artifacts_and_clean_install_readback() -> 
     assert "downloaded file differs from canonical file" in releasing
     assert 'uv venv --python 3.11 "$RELEASE_READBACK_DIR/venv"' in releasing
     assert '"$RELEASE_READBACK_BIN/agent-libos" --db local demo' in releasing
-    for entrypoint in CORE_CONSOLE_SCRIPTS:
+    for entrypoint in EXPECTED_CONSOLE_SCRIPTS:
         assert f'"$RELEASE_READBACK_BIN/{entrypoint}" --help' in releasing
 
 
@@ -1671,7 +1671,7 @@ def test_release_documentation_covers_every_console_script() -> None:
                 ROOT / "docs" / "development.md",
                 ROOT / "docs" / "release_status.md",
             ),
-            CORE_CONSOLE_SCRIPTS,
+            EXPECTED_CONSOLE_SCRIPTS,
         ),
         (
             (

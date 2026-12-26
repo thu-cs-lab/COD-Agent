@@ -10,6 +10,7 @@ verified: false
 - 在 QEMU 中运行监控程序 kernel，用 term 连接它，掌握 A、F、D、U、G、R 等命令。
 - 用 RISC-V 汇编完成三个程序：前 10 个 Fibonacci 数（前两项为 1）存入 `0x80400000` 起的 10 个字；从终端输出 ASCII 可见字符 `0x21`~`0x7E`；第 60 个 Fibonacci 数存入 `0x80400000` 起的 8 个字节。结果用 D 命令检查。
 - 实验报告（汇编代码、过程截图）、监控程序与 term 的代码分析报告、思考题。
+- 实验 1 可使用基础版监控程序 19 条指令以外的 RV32I 指令，建议保留反汇编。实验 5 只要求指定程序的 8 条指令。参加大实验（实验 6）时，须实现实验 1 程序实际用到的额外指令，随程序一并验收。
 
 ## 关键文件与信号
 - 监控程序仓库 supervisor-rv（评测使用 v1.19）：`kernel/`（汇编源码与 Makefile）、`term/term.py`（需要 Python 3 和 pyserial）、`README.md`（指令列表、地址空间、命令说明，必读）。
@@ -40,6 +41,7 @@ verified: false
 
 ## 相关文档
 - [实验 1](https://lab.cs.tsinghua.edu.cn/cod-lab-docs/labs/lab1/lab1/)、[监控程序和终端程序](https://lab.cs.tsinghua.edu.cn/cod-lab-docs/labs/lab1/monitor/)
+- [大实验指令范围](https://lab.cs.tsinghua.edu.cn/cod-lab-docs/labs/lab6/lab6/)
 - [硬件平台模拟环境](https://lab.cs.tsinghua.edu.cn/cod-lab-docs/labs/lab1/emulator/)、[RISC-V 汇编语言程序的调试](https://lab.cs.tsinghua.edu.cn/cod-lab-docs/labs/lab1/riscv-assembly/)、[RISC-V 指令概况](https://lab.cs.tsinghua.edu.cn/cod-lab-docs/labs/lab1/riscv-inst/)
 - [程序和二进制文件](https://lab.cs.tsinghua.edu.cn/cod-lab-docs/labs/lab5/program/)、[2020 问答](https://lab.cs.tsinghua.edu.cn/cod-lab-docs/faq2020/)、[2023 问答](https://lab.cs.tsinghua.edu.cn/cod-lab-docs/faq2023/)
 - 卡片：riscv-toolchain-prefix、term-port-in-use、gcc-zicsr-misa-spec、supervisor-version-mismatch

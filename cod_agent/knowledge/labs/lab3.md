@@ -18,11 +18,12 @@ verified: false
 - `sram_tester`：`TEST_ROUNDS = 1000`，先写 1000 次再读 1000 次；`SEL` 有整字、半字和单字节多种组合；出错后停在 `ST_ERROR`。
 
 ## 常见症状 → 可能原因 → 如何取证
-- 仿真结束时 `test_done`、`test_error` 都是 0 → 模板 tb 在 11.2 µs 就结束，测试远没跑完 → 卡片 lab3-tb-false-pass。
+- 仿真结束时 `test_done`、`test_error` 都是 0 → 旧模板在 11.2 µs 就结束，修订版有完成检查。确认是否先碰到工具的时限 → 卡片 lab3-tb-false-pass。
 - Master 停在 `ST_WRITE_ACTION`/`ST_READ_ACTION` 不动 → 控制器没有给出 ACK，或 ACK 依赖了不该依赖的条件 → 卡片 wishbone-stuck-no-ack。
 - 读回的数据某些字节是 Z 或 X → 三态门方向、`be_n` 位宽或极性不对，或 CPLD 串口没有禁用 → 卡片 sram-tristate-xz。
 - 写入位置错乱 → 字节地址没有转换成字地址 → 卡片 sram-byte-word-address。
-- `test_error` 为 1 → 看 `test_error_round`、`test_error_addr` 和读出/预期数据，对照这一次访问的 `SEL` 判断是哪个字节出错，再回到对应的写操作。
+- `test_error` 为 1 → 在失败读的 ACK 采样沿核对 `wbm_adr_o`、`wbm_sel_o`、`wbm_dat_i` 和 `u_sram_tester.data_expected`，再回查对应写操作。旧版 `817ccb0`、`a6fe4ac` 进入 `ST_ERROR` 后才采样，地址和预期值已清零。修订版在读 ACK 时锁存，可直接查看 `test_error_round`、`test_error_addr` 和读出/预期数据。
+- 四态仿真中，旧版可能漏掉 X/Z。修订版只比较 `SEL` 选中的字节，选中字节含 X/Z 也判失配，未选中字节不参与比较。Verilator 的二态仿真无法验证该项，需用四态仿真器复查。
 - 仿真报 `lfsr_prng.sv:71` 一类的错误（开源仿真器）→ 卡片 icarus-unpacked-array-param。
 - 仿真正确但上板失败 → 检查是否满足 SRAM 时序（地址、数据和使能信号的建立与保持）、是否有 latch 或 X → 卡片 sim-vs-board。
 - 平台记录与仿真的地址对不上 → 平台只记录 BaseRAM，显示的是抹去最低两位的 Wishbone 字节地址；仿真中的种子要与上板一致（评测用 `0x1` 和 `0x6`，模板 tb 用 `0x2`）。
@@ -30,7 +31,7 @@ verified: false
 
 ## 本地复现建议
 1. hdl_lint 检查 `sram_controller.sv`。
-2. hdl_simulate 运行 `lab3_tb`；想看到完整结果时，在你自己的 tb 里把仿真时长加到能跑完全部轮次（粗略估计至少数百微秒，取决于每次访问的周期数），把种子改成评测值。
+2. hdl_simulate 选 lab3 预设。若 `lab3_tb` 例化 `sram_test_monitor`，用 `files` 补上 `thinpad_top.srcs/sim_1/new/sram_test_monitor.sv`。预设时限 1 ms，要观察修订版的 10 ms 超时，需将 `stop_ns` 设得更长。用自己的 tb 对齐评测种子并确认所有轮次都已完成。
 3. vcd_inspect 查看一次读和一次写：`wb_stb_i`、`wb_ack_o`、`sram_addr`、`sram_be_n`、`sram_ce_n`/`sram_oe_n`/`sram_we_n` 与 `sram_data`，核对时序和字节使能。
 4. 综合或比特流报错时，用 explain_log 解释日志。
 

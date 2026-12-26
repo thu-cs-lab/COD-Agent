@@ -99,13 +99,13 @@ def test_keys_are_stored_per_service_host(url: str, slot: str) -> None:
 @pytest.mark.parametrize(("text", "tokens"), [
     ("262144", 262_144), ("131,072", 131_072), ("128k", 128_000), ("128K", 128_000), ("1M", 1_000_000),
     ("1.5m", 1_500_000), (" 64_000 ", 64_000), ("", None), ("abc", None), ("12.5", None), ("-1", None),
-    ("128kb", None),
+    ("128kb", None), ("32k", 32_000), ("256k", 256_000),
 ])
 def test_context_windows_accept_plain_and_k_m_counts(text: str, tokens: int | None) -> None:
     assert parse_token_count(text) == tokens
 
 
-def test_no_provider_is_preset_and_the_default_window_is_256k() -> None:
+def test_no_provider_is_preset_and_the_default_window_is_262144() -> None:
     from cod_agent import providers
 
     assert DEFAULT_CONTEXT_WINDOW == 262_144
@@ -174,16 +174,40 @@ def test_context_windows_too_small_for_the_tutor_are_refused_clearly(window: int
     _model(context_window=MIN_CONTEXT_WINDOW).validate()
 
 
+@pytest.mark.parametrize("window", ["0", "0k", "12k", "32k"])
 def test_scripted_setup_with_a_small_window_fails_with_a_clear_message(
-        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+        window: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from cod_agent.cli import main
 
     monkeypatch.setenv("FIXTURE_KEY", "sk-fixture-000000")
     assert main(["setup", "--base-url", "https://gateway.example.edu.cn/v1", "--model", "m1",
-                 "--context-window", "12k", "--key-env", "FIXTURE_KEY", "--no-test"]) == 2
+                 "--context-window", window, "--key-env", "FIXTURE_KEY", "--no-test"]) == 2
     error = capsys.readouterr().err
     assert "上下文窗口" in error and str(MIN_CONTEXT_WINDOW) in error
     assert not load_settings().configured
+    assert load_api_key("gateway.example.edu.cn") is None
+
+
+def test_setup_with_only_zero_window_refuses_to_replace_or_reuse_saved_value(
+        capsys: pytest.CaptureFixture[str]) -> None:
+    from cod_agent.cli import main
+
+    save_settings(Settings(model=_model()))
+    assert main(["setup", "--context-window", "0"]) == 2
+    assert str(MIN_CONTEXT_WINDOW) in capsys.readouterr().err
+    assert load_settings().model == _model()
+
+
+def test_setup_with_only_no_test_is_noninteractive_and_skips_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cod_agent import wizard
+    from cod_agent.cli import main
+
+    save_settings(Settings(model=_model()))
+    save_api_key("api.example.com", "sk-fixture-000000")
+    monkeypatch.setattr(wizard, "interactive_setup", lambda: pytest.fail("unexpected prompt"))
+    monkeypatch.setattr(wizard, "check_model", lambda *_: pytest.fail("unexpected model request"))
+    assert main(["setup", "--no-test"]) == 0
+    assert load_settings().model == _model()
 
 
 def test_lab_state_is_validated(tmp_path: Path) -> None:
@@ -233,7 +257,7 @@ def _wizard(answers: list[str], key: str = "sk-test-0123456789",
     return code, prompts, tested
 
 
-def test_setup_wizard_asks_for_the_service_and_defaults_to_a_256k_window(
+def test_setup_wizard_asks_for_the_service_and_defaults_to_262144_tokens(
         capsys: pytest.CaptureFixture[str]) -> None:
     code, prompts, tested = _wizard(["https://api.example.com/v1", "example-chat", ""])
 
